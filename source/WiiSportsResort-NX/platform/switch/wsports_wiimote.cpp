@@ -1191,7 +1191,7 @@ void RebuildMenuView() {
         break;
       }
     if (state == kWsportsUpdateDone)
-      Row(v, newer ? "A new version is out" : "Up to date", newer ? "build it again with the installer" : "");
+      Row(v, newer ? "A new version is out" : "Up to date", newer ? "open the launcher to update" : "");
     // What's new, a row a line, broken between words.
     for (const char* rest = notes; *rest && v.rowCount < kWsportsMenuRows - 1;) {
       size_t take = std::strlen(rest);

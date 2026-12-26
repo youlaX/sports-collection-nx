@@ -36,7 +36,7 @@ def build(devkitpro, assets, out):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         objects = []
-        for name in ("main", "ui", "music", "update"):
+        for name in ("main", "ui", "music", "update", "updater", "patch"):
             obj = tmp / f"{name}.o"
             subprocess.run([*cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-D__SWITCH__",
                             f"-I{dkp / 'libnx/include'}", f"-I{portlibs / 'include'}",

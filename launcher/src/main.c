@@ -12,6 +12,7 @@
 #include "music.h"
 #include "ui.h"
 #include "update.h"
+#include "updater.h"
 
 #define HOME "sdmc:/switch/wiisports-launcher"
 // Where each game may be. The first one found is started.
@@ -195,6 +196,7 @@ int main(void) {
     return 1;
   }
   config_load(&s.selected, &s.musicOn);
+  update_recover("sdmc:/");  // before the games are looked for
   const char* game[kGames];
   for (int i = 0; i < kGames; i++) {
     game[i] = find_game(i);
@@ -222,7 +224,7 @@ int main(void) {
   framebufferMakeLinear(&fb);
 
   const char* start = NULL;
-  bool leaving = false, touched = false;
+  bool leaving = false, touched = false, updating = false;
   int touchCard = -1;
   u64 last = armGetSystemTick(), batteryAt = 0, messageUntil = 0;
   for (int i = 0; i < kGames; i++) s.lift[i] = i == s.selected;
@@ -236,7 +238,18 @@ int main(void) {
     padUpdate(&pad);
     const u64 down = padGetButtonsDown(&pad);
     bool play = false;
-    if (!leaving) {
+    s.canUpdate = !blocked && update_can_install();
+    if (update_busy()) {  // the games' files are being remade: nothing else until it ends
+      if (down & HidNpadButton_B) update_cancel();
+      updating = true;
+    } else if (updating) {  // a game may have been put in place just now
+      updating = false;
+      for (int i = 0; i < kGames; i++) s.installed[i] = (game[i] = find_game(i)) != NULL;
+    } else if (!leaving) {
+      if (s.canUpdate && (down & HidNpadButton_X)) {
+        update_install_start();
+        updating = true;
+      }
       if (down & HidNpadButton_AnyLeft) s.selected = 0;
       if (down & HidNpadButton_AnyRight) s.selected = 1;
       play = (down & (HidNpadButton_A | HidNpadButton_ZL | HidNpadButton_ZR)) != 0;
@@ -259,8 +272,8 @@ int main(void) {
         s_play = s.musicOn;
         config_save(s.selected, s.musicOn);
       }
-      if (down & HidNpadButton_Plus) leaving = true;
-      if (play && !leaving) {
+      if (down & HidNpadButton_Plus) leaving = !updating;
+      if (play && !leaving && !updating) {
         if (!game[s.selected]) {
           s.message = s.selected ? "Copy wiisportsresort.nro to the switch folder of the SD card"
                                  : "Copy wiisports.nro to the switch folder of the SD card";
@@ -276,7 +289,7 @@ int main(void) {
       messageUntil = 0;
       s.message = blocked;
     }
-    if (!messageUntil && !blocked) s.message = update_notice();  // a newer version, once the check knows
+    if (!messageUntil && !blocked) s.message = update_notice();  // a newer version, or how its installation goes
     if (power && now >= batteryAt) {
       batteryAt = now + armNsToTicks(10000000000ull);
       u32 percent = 0;

@@ -15,9 +15,9 @@ the executable, and stops if it finds one.
 ## Versions
 
 `docs/install/version.json` is the collection's version. The installer copies it next to the launcher, and the launcher
-compares it with the page's own copy at every start (`launcher/src/update.c`): when the page has a newer one, it says to
-build again. Raise it with every change players should rebuild for. Nothing is downloaded on the console: the games are
-made from each player's disc.
+compares it with the page's own copy at every start (`launcher/src/update.c`): when the page has a newer one, it says
+so. If there is a patch for the installed version, the launcher offers to install it; otherwise the games have to be built again.
+`updates/release.py` puts out a version in one go, engine and patches included: see `updates/README.md`.
 
 ## Remaking `docs/install/engine`
 
@@ -28,7 +28,7 @@ python web/make_kit.py . <kits>
 python web/make_engine.py <kits> <LLVM build>/bin <translator>/wwwroot/_framework <launcher with the project's drawings>
 ```
 
-Remake the kits after every change to the runtime or renderer. The compiler and translator only change when their own
+`updates/release.py` does both of these with the compilers that are already in `docs/install/engine`. Remake the kits after every change to the runtime or renderer. The compiler and translator only change when their own
 sources do.
 
 ### The compiler and linker

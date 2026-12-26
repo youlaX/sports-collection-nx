@@ -28,7 +28,8 @@ def main():
     (ENGINE / "translator").mkdir(parents=True)
     for name in ("clang", "lld"):
         shutil.copyfile(tools / f"{name}.js", ENGINE / f"{name}.js")
-        (ENGINE / f"{name}.wasm.gz").write_bytes(packed((tools / f"{name}.wasm").read_bytes()))
+        ready = tools / f"{name}.wasm.gz"  # from an engine made before: the same file again, not packed anew
+        (ENGINE / ready.name).write_bytes(ready.read_bytes() if ready.exists() else packed((tools / f"{name}.wasm").read_bytes()))
     for f in translator.iterdir():
         if f.is_file() and f.suffix in (".js", ".wasm", ".json"):
             shutil.copyfile(f, ENGINE / "translator" / f.name)

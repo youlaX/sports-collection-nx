@@ -39,7 +39,7 @@ class Assets(C.Structure):
 
 class State(C.Structure):
     _fields_ = [("selected", C.c_int), ("lift", C.c_float * 2), ("fade", C.c_float), ("time", C.c_float),
-                ("installed", C.c_int * 2), ("musicOn", C.c_int), ("battery", C.c_int), ("charging", C.c_int),
+                ("installed", C.c_int * 2), ("musicOn", C.c_int), ("canUpdate", C.c_int), ("battery", C.c_int), ("charging", C.c_int),
                 ("message", C.c_char_p)]
 
 
@@ -73,10 +73,13 @@ def main():
     print("cut files refused:", refused, "of 5")
     fb = (C.c_uint32 * (W * H))()
     for name, s in {
-        "1": State(0, (1, 0), 1, 0.5, (1, 1), 1, 82, 1, None),
-        "2": State(1, (0, 1), 1, 1.0, (1, 1), 0, 12, 0, None),
-        "missing": State(1, (0, 1), 1, 1.0, (1, 0), 1, 100, 0, b"Copy wiisportsresort.nro to the switch folder of the SD card"),
-        "album": State(0, (0.4, 0.6), 1, 1.0, (1, 1), 1, -1, 0, b"Open the homebrew menu by holding R while starting any game, not from the Album"),
+        "1": State(0, (1, 0), 1, 0.5, (1, 1), 1, 0, 82, 1, None),
+        "2": State(1, (0, 1), 1, 1.0, (1, 1), 0, 0, 12, 0, None),
+        "missing": State(1, (0, 1), 1, 1.0, (1, 0), 1, 0, 100, 0, b"Copy wiisportsresort.nro to the switch folder of the SD card"),
+        "update": State(0, (1, 0), 1, 1.0, (1, 1), 1, 1, 82, 0, b"Version 1.2.0 is out. Press X to update"),
+        "working": State(0, (1, 0), 1, 1.0, (1, 1), 1, 0, 82, 0, b"Updating Wii Sports Resort... 100%   B: stop"),
+        "other": State(0, (1, 0), 1, 1.0, (1, 1), 1, 0, 82, 0, b"The SD card could not be written. Is it full? Nothing was changed"),
+        "album": State(0, (0.4, 0.6), 1, 1.0, (1, 1), 1, 0, -1, 0, b"Open the homebrew menu by holding R while starting any game, not from the Album"),
     }.items():
         lib.ui_draw(fb, C.byref(a), C.byref(s))
         png(out / f"screen-{name}.png", bytes(fb))

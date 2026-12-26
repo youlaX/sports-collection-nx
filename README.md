@@ -104,8 +104,8 @@ is in this repository), and the text in the console's own font. L and R change i
 - **Controls.** The Wii buttons of the controller that pressed last, one set for a left Joy-Con and one for
   everything else. Pick a row and press A (a stick click on a left Joy-Con), then the button you want.
   The pointer speed is set here too. Kept in `buttons.cfg` and `controls.cfg` next to the game.
-- **Updates.** The version installed and the newest one; press A to check. A new version is built again
-  with the installer, from your disc.
+- **Updates.** The version installed and the newest one; press A to check. The launcher installs a new
+  version when there is a patch for yours; otherwise build it again with the installer, from your disc.
 
 Press + or - to play. SL and SR are not needed.
 

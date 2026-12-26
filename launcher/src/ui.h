@@ -29,6 +29,7 @@ typedef struct {
   float time;          // seconds
   int installed[kGames];
   int musicOn;
+  int canUpdate;  // show X
   int battery, charging;  // percent, or -1
   const char* message;    // a warning above the button hints, or NULL
 } UiState;
