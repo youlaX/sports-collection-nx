@@ -29,13 +29,40 @@
       at your own risk.</p>
 
     <h2>Version 1.5</h2>
+    <p>Much better optimised than the last version. Overclocking is no longer needed. If you find some stutters, a very small overclock should fix them.</p>
+    <h3>Tested sports</h3>
+    <p>These ran at full speed without noticeable stutters in our play tests, on a real Switch at stock clocks:</p>
     <ul>
-      <li><b>Faster:</b> the game code is compiled with profiles recorded on the console, Resort's most used functions are written
-        by hand, and the graphics threads do less work for each draw.</li>
-      <li><b>Fixed:</b> baseball staying on the VS screen, Swordplay's Speed Slice closing after about a minute, and slow aiming in
-        Wii Sports being cancelled out as gyro drift.</li>
-      <li><b>Changed:</b> the clock setting is gone from the players menu, and the launcher can install later versions by itself.
-        For 1.5 everyone has to build once more with the installer.</li>
+      <li>Tennis</li>
+      <li>Table tennis</li>
+      <li>Baseball</li>
+      <li>Swordplay</li>
+      <li>Basketball</li>
+      <li>Boxing (two players not tested)</li>
+    </ul>
+    <p>The other sports have not been tested as closely yet.</p>
+    <h3>Improvements and changes since the last version</h3>
+    <p><b>Faster</b></p>
+    <ul>
+      <li>The game code is compiled with profiles recorded on the console, so the busiest parts run faster.</li>
+      <li>Resort: 18 of the most used functions, such as the table tennis ball physics, are written by hand.</li>
+      <li>Rows of small shapes are drawn in one go instead of one by one.</li>
+      <li>Textures and models that did not change are no longer checked again every frame.</li>
+      <li>Screen copies reuse free images instead of making new ones during play.</li>
+      <li>The game and graphics threads wait less for each other, and calls into the graphics library are cheaper.</li>
+      <li>Ten shader optimisations that leave the picture the same, and more shaders are ready before the first match.</li>
+      <li>The GPU compresses colour and depth buffers.</li>
+    </ul>
+    <p><b>Fixed</b></p>
+    <ul>
+      <li>Baseball no longer stays on the VS screen: short button presses are not missed any more.</li>
+      <li>Swordplay's Speed Slice no longer closes after about a minute.</li>
+      <li>Wii Sports: slow aiming, such as with the pointer, is no longer cancelled out as gyro drift.</li>
+    </ul>
+    <p><b>Changed</b></p>
+    <ul>
+      <li>The clock speed setting (Console tab) is gone from the players menu.</li>
+      <li>The launcher can install later versions by itself. For 1.5 everyone has to build once more with the installer.</li>
     </ul>
 
     <h2>Known issues</h2>

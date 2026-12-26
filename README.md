@@ -23,19 +23,38 @@ makes more heat, uses more battery and is at your own risk.
 
 ## Version 1.5
 
+Much better optimised than the last version. Overclocking is no longer needed. If you find some stutters, a very small overclock should fix them.
+
+**Tested sports.** These ran at full speed without noticeable stutters in our play tests, on a real Switch at stock clocks:
+
+- Tennis
+- Table tennis
+- Baseball
+- Swordplay
+- Basketball
+- Boxing (two players not tested)
+
+The other sports have not been tested as closely yet.
+
+### Improvements and changes since the last version
+
 **Faster:**
-- The game code is compiled with profiles recorded on the console (`work/pgo/*.extbin`), so the compiler knows what is hot.
-- Resort: 18 of the most used functions, such as the table tennis ball physics, are written by hand (`source/tooling/natives.h`).
-- Less work for each draw on the graphics threads, and cheaper calls from the game into the graphics library.
-- The GPU compresses colour and depth buffers, and more shaders are ready before the first match.
+- The game code is compiled with profiles recorded on the console, so the busiest parts run faster.
+- Resort: 18 of the most used functions, such as the table tennis ball physics, are written by hand.
+- Rows of small shapes are drawn in one go instead of one by one.
+- Textures and models that did not change are no longer checked again every frame.
+- Screen copies reuse free images instead of making new ones during play.
+- The game and graphics threads wait less for each other, and calls into the graphics library are cheaper.
+- Ten shader optimisations that leave the picture the same, and more shaders are ready before the first match.
+- The GPU compresses colour and depth buffers.
 
 **Fixed:**
 - Baseball no longer stays on the VS screen: short button presses are not missed any more.
 - Swordplay's Speed Slice no longer closes after about a minute.
-- Wii Sports motion: slow aiming, such as with a bow or the pointer, is no longer cancelled out as gyro drift.
+- Wii Sports: slow aiming, such as with the pointer, is no longer cancelled out as gyro drift.
 
 **Changed:**
-- The Console tab, which let you choose clock speeds, is gone from the players menu.
+- The clock speed setting (Console tab) is gone from the players menu.
 - The launcher can install later versions by itself. For 1.5 everyone has to build once more with the installer.
 
 ## Known issues
