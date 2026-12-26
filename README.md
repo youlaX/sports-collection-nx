@@ -18,9 +18,8 @@ Version 1.5 is tuned for the console's stock clocks. The games never change your
 setting. The one exception is handheld mode, where they use Nintendo's own 460.8 MHz GPU profile, the one Nintendo gives other
 games (`gpu_handheld_460 0` in perf.cfg turns it off).
 
-Two-player table tennis can still dip below 60 frames a second at stock clocks. If you raise the clocks yourself, with a tool
-such as sys-clk or Horizon OC, read up on safe limits for your model first: it makes more heat, uses more battery and is at
-your own risk.
+If you raise the clocks yourself, with a tool such as sys-clk or Horizon OC, read up on safe limits for your model first: it
+makes more heat, uses more battery and is at your own risk.
 
 ## Version 1.5
 
@@ -41,14 +40,9 @@ your own risk.
 
 ## Known issues
 
-- **Two-player table tennis** can still dip at stock clocks. See [clock speed](#clock-speed).
-- **Swordplay:** some effects can look wrong for a moment while slicing.
-- **The first version raised the clocks by itself.** If you have it, build the games again and replace the files.
-- **Mii avatars can look corrupted**, mostly the small Mii pictures at the top of the screen. This is flagged and will be
-  fixed later, not in this version.
-- Memory use in Resort grows slowly during a long session. Restart the game after a few hours.
-- The first visit to a sport can stutter or pause while its shaders are prepared. The next start has them ready.
-- Wii Sports: golf motion is not finished, and some banners can be missing.
+- Mii avatars can still look corrupted.
+- Motion movement is not very accurate.
+- In the slice minigame, the background shaders sometimes break. It is not a big issue.
 
 ## Install
 
