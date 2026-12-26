@@ -24,6 +24,7 @@ public static partial class Bridge
             Run("translate-recursive", "0x80006310", "--project", Project, "--threads", "1", "--prune-stale", "--output-metadata", metadata);
             Run("generate-data-init", "--project", Project);
             Console.WriteLine($"[web] {SingleFma($"{Out}/functions")} multiply-adds of single values");
+            Console.WriteLine($"[web] {Natives($"{Out}/functions")} functions hooked");
             Run("emit-build-shards", "--project", Project, "--base-metadata", metadata, "--base-functions-dir", $"{Out}/functions",
                 "--native-source-dir", "/ws/build/wiicompiled-fpscr/runtime/src", "--out", $"{Out}/build_shards");
             return 0;
@@ -48,6 +49,37 @@ public static partial class Bridge
     private static readonly Regex Entry = new(@"^PPC_FPR (f\d+) = (ctx->fpr\[|native_f)", RegexOptions.CultureInvariant);
     private static readonly Regex Copy = new(@"^(?:-?(f\d+)\.d|std::fabs\((f\d+)\.d\))$", RegexOptions.CultureInvariant);
     private static readonly Regex Whole = new(@"^(f\d+) = (.+);$", RegexOptions.CultureInvariant);
+
+    /// <summary>The hand-written functions are called first: web_rules() of source/tooling/natives.py, which the kit carries.</summary>
+    private static int Natives(string functions)
+    {
+        const string rules = "/ws/natives.json";
+        if (!File.Exists(rules)) return 0;
+        using var list = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(rules));
+        var done = 0;
+        foreach (var rule in list.RootElement.EnumerateArray())
+        {
+            var path = $"{functions}/{rule.GetProperty("file").GetString()}";
+            var text = File.ReadAllText(path).Replace("\r\n", "\n");
+            foreach (var edit in rule.GetProperty("edits").EnumerateArray())
+            {
+                string old = edit[0].GetString()!, now = edit[1].GetString()!;
+                var found = text.Split(old).Length - 1;
+                if (found != edit[2].GetInt32()) throw new InvalidOperationException($"{path}: {found} places fit, not {edit[2].GetInt32()}");
+                text = text.Replace(old, now);
+            }
+            if (rule.TryGetProperty("include", out _))
+            {
+                var lines = text.Split('\n').ToList();
+                var first = lines.FindIndex(l => l.StartsWith("extern \"C\" void func_", StringComparison.Ordinal));
+                lines.Insert(lines.FindLastIndex(first, l => l.StartsWith("#include", StringComparison.Ordinal)) + 1, "#include \"natives.h\"");
+                text = string.Join('\n', lines);
+            }
+            File.WriteAllText(path, text);
+            done++;
+        }
+        return done;
+    }
 
     /// <summary>A multiply-add of single-precision values becomes one instruction: single_fma() of source/build_nx.py.</summary>
     private static int SingleFma(string functions)

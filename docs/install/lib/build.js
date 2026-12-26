@@ -137,12 +137,12 @@ export async function build({ disc, cover, output, size = compilers(), report = 
       const input = kit.pick((p) => p.startsWith("/ws/"));
       let sources;
       try {
-        sources = new Map(entries(await translator.run({ job: "translate", nonEabi: kit.info.non_eabi, files: pack([...entries(input), ["/ws/main.dol", game.data]]) })));
+        sources = new Map(entries(await translator.run({ job: "translate", nonEabi: kit.info.non_eabi, reloadElision: kit.info.reload_elision ?? "0", files: pack([...entries(input), ["/ws/main.dol", game.data]]) })));
       } finally { clearInterval(timer); translator.end(); open.delete(translator); }
       log(`${game.name}: translated in ${Math.round((performance.now() - began) / 1000)} s`);
       show(() => { part.translate = 1; });
 
-      const common = { headers: kit.pick((p) => /^\/w\/.*(?<!\.(o|a|ld))$/.test(p)) };
+      const common = { headers: kit.pick((p) => /^\/w\/.*(?<!\.(o|a|ld|sym))$/.test(p)) };
       const groups = { data: [], dispatch: [], registration: [], shards: [] };
       const name = (p) => p.slice(p.lastIndexOf("/") + 1);
       const add = (group, kind, path, more = []) => groups[group].push({ kind, path, more });
@@ -181,7 +181,7 @@ export async function build({ disc, cover, output, size = compilers(), report = 
         const args = kit.info.link.flatMap((a) => (a === "@shards@" ? ["--start-lib", ...of("shards"), "--end-lib"] : /^@\w+@$/.test(a) ? of(a.slice(1, -1)) : [a]));
         const linker = new Job(log);
         open.add(linker);
-        const program = await linker.run({ job: "link", module: lld, args, name: ELF, files: [kit.pick((p) => /^\/w\/.*\.(o|a|ld)$/.test(p)), pack(objects)],
+        const program = await linker.run({ job: "link", module: lld, args, name: ELF, files: [kit.pick((p) => /^\/w\/.*\.(o|a|ld|sym)$/.test(p)), pack(objects)],
           icon: icon(game), nacp: kit.get("/nro/nacp").slice(), romfs: kit.pick((p) => p.startsWith("/romfs/"), (p) => p.slice(7)) });
         linker.end();
         open.delete(linker);

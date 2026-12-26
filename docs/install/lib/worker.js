@@ -39,13 +39,13 @@ const jobs = {
     return [program, [program.buffer]];
   },
 
-  async translate({ files, nonEabi }) {
+  async translate({ files, nonEabi, reloadElision }) {
     for (const k of ["log", "info", "warn", "error"]) console[k] = (...a) => postMessage({ log: a.join(" ") });
     const { dotnet } = await import(new URL("../engine/translator/dotnet.js", import.meta.url));
     // The jiterpreter compiles small pieces on the fly, which fails over 2 GB; nearly everything is compiled already.
     const { getAssemblyExports, getConfig, Module } = await dotnet
       .withRuntimeOptions(["traces", "interp-entry", "jit-call"].map((x) => `--no-jiterpreter-${x}-enabled`))
-      .withEnvironmentVariable("KARTPAD_RELOAD_ELISION", "0")
+      .withEnvironmentVariable("KARTPAD_RELOAD_ELISION", reloadElision)
       .withEnvironmentVariable("WSPORTS_NO_RANGES", "0").withEnvironmentVariable("WEB_NON_EABI", nonEabi).create();
     const bridge = (await getAssemblyExports(getConfig().mainAssemblyName)).TranslatorWeb.Bridge, disk = Module.FS;
     for (const [path, data] of entries(files)) { disk.mkdirTree(path.slice(0, path.lastIndexOf("/"))); disk.writeFile(path, data); }

@@ -12,47 +12,37 @@ recompilation: the games' code is translated to C++ and compiled for the Switch.
 **Original author:** [Alex](https://github.com/Alexgg1014), who started the port and got both games running.
 **Port continued by:** youla, with the work listed under [What changed](#what-changed-since-the-first-version).
 
-## Important: clock speed
+## Clock speed
 
-The games never raise your console's clocks. (From 1.1, handheld mode uses Nintendo's stock 460.8 MHz GPU profile; see
-[Version 1.1](#version-11-in-testing).) For smooth gameplay, these are the speeds they were tested at. Set them
-yourself with a clock tool such as sys-clk or Horizon OC:
+Version 1.5 is tuned for the console's stock clocks. The games never change your clocks, and the menu no longer has a clock
+setting. The one exception is handheld mode, where they use Nintendo's own 460.8 MHz GPU profile, the one Nintendo gives other
+games (`gpu_handheld_460 0` in perf.cfg turns it off).
 
-| Part | Handheld | Docked |
-|---|---|---|
-| CPU | 1785 MHz | 1785 MHz |
-| GPU | 768 MHz | 921 MHz |
-| Memory | 1600 MHz | 1600 MHz |
+Two-player table tennis can still dip below 60 frames a second at stock clocks. If you raise the clocks yourself, with a tool
+such as sys-clk or Horizon OC, read up on safe limits for your model first: it makes more heat, uses more battery and is at
+your own risk.
 
-> [!WARNING]
-> **Switch v1 or Lite:** do not simply copy these. They can be too much for your console, above all in handheld mode. Read up
-> on safe limits for your model first. Raising clocks makes more heat, uses more battery and is at your own risk.
-
-At stock speed the games run, but matches slow down.
-
-## Version 1.1 (in testing)
-
-The source for 1.1 is in this repository. The web installer still builds 1.0 until its parts are rebuilt.
+## Version 1.5
 
 **Faster:**
-- The GPU compresses colour and depth buffers (perf.cfg `dk_compress 3`), which saves memory bandwidth in every frame.
-- The 2,000 functions that run most are placed side by side in the program (`work/pgo/*.order.ld`, made from profiles
-  recorded on the console). This means fewer cache and memory-page misses. It changes layout only, not behaviour.
-- Resort: vertex data is no longer hashed twice per frame when it fits in memory, and one GPU cache pass is skipped
-  (`dk_pass_l2 0`).
-- Handheld: the games use Nintendo's own 460.8 MHz handheld GPU profile, the one Nintendo gives other games, in place
-  of 307.2 MHz. CPU and memory clocks are not touched. Turn it off with `gpu_handheld_460 0` in perf.cfg.
+- The game code is compiled with profiles recorded on the console (`work/pgo/*.extbin`), so the compiler knows what is hot.
+- Resort: 18 of the most used functions, such as the table tennis ball physics, are written by hand (`source/tooling/natives.h`).
+- Less work for each draw on the graphics threads, and cheaper calls from the game into the graphics library.
+- The GPU compresses colour and depth buffers, and more shaders are ready before the first match.
 
 **Fixed:**
+- Baseball no longer stays on the VS screen: short button presses are not missed any more.
 - Swordplay's Speed Slice no longer closes after about a minute.
-- Wii Sports motion: gyro drift is learnt only while the Joy-Con lies still. Slow aiming, such as with a bow or the
-  pointer, is no longer cancelled out as drift.
+- Wii Sports motion: slow aiming, such as with a bow or the pointer, is no longer cancelled out as gyro drift.
+
+**Changed:**
+- The Console tab, which let you choose clock speeds, is gone from the players menu.
+- The launcher can install later versions by itself. For 1.5 everyone has to build once more with the installer.
 
 ## Known issues
 
-- **Baseball can stay on the VS screen.** It accepts A only at certain moments: press A several times until it moves
-  on. The cause is not found yet.
-- **Not smooth at stock clocks.** Expect slowdowns in matches. See [clock speed](#important-clock-speed).
+- **Two-player table tennis** can still dip at stock clocks. See [clock speed](#clock-speed).
+- **Swordplay:** some effects can look wrong for a moment while slicing.
 - **The first version raised the clocks by itself.** If you have it, build the games again and replace the files.
 - **Mii avatars can look corrupted**, mostly the small Mii pictures at the top of the screen. This is flagged and will be
   fixed later, not in this version.
@@ -129,7 +119,7 @@ The standard buttons:
 
 ## What changed since the first version
 
-- 60 frames a second in most scenes with raised clocks, up from about 20. How it was done is in
+- 60 frames a second in most scenes, up from about 20. How it was done is in
   [the porting guide](docs/PORTING-A-WII-GAME.md#6-speed).
 - Motion is no longer inverted, and one person can hold two Joy-Cons.
 - Fixed: the blank screen in table tennis, the two-player screen, missing and repeating sound, and several crashes.

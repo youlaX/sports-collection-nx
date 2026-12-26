@@ -1054,3 +1054,153 @@ edit("switch/deko/backend_commands.cpp",
       "  else\n"
       "    swdk::submit(\"Aurora queue submit\");\n"))
 print("GPU starts at the queue submit")
+
+# ---- 1.5: vertex strides cached per format (table tennis profile, 2026-12-19) ------------------------------------
+# ShadowStrideFor walked all 26 attributes for every draw command and every display list the game thread followed,
+# though the layout changes rarely: ~2-3 % of the game thread in table tennis. Each writer of the guest's layout copy
+# now bumps a version and the stride of each format is kept until it moves. perf.cfg `gxh_stride_cache` 0 = off,
+# 2 = also compute the old way and turn the shadow off (the safe fallback) on any difference.
+_V = "build/wiicompiled-fpscr/runtime/src/hle/gx/gx_vertex.cpp"
+edit(_V,
+     ("uint32_t g_vtxFmtKnown[GX_MAX_VTXFMT]{};\n",
+      "uint32_t g_vtxFmtKnown[GX_MAX_VTXFMT]{};\n"
+      "uint64_t g_vtxLayoutVer = 1;   // guest thread only: bumped by every write to the shadow layout\n"),
+     ("void ShadowVtxDesc(uint32_t a, uint32_t t) {\n    GxHle::detail::g_vertexPayloadBytes = 0;\n",
+      "void ShadowVtxDesc(uint32_t a, uint32_t t) {\n    GxHle::detail::g_vertexPayloadBytes = 0;\n"
+      "    ++g_vtxLayoutVer;\n"),
+     ("void ShadowVtxFmt(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr) {\n"
+      "    GxHle::detail::g_vertexPayloadBytes = 0;\n",
+      "void ShadowVtxFmt(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t fr) {\n"
+      "    GxHle::detail::g_vertexPayloadBytes = 0;\n    ++g_vtxLayoutVer;\n"),
+     ("            TurnVtxShadowOff(\"verify mismatch (a writer is not tracked)\");\n",
+      "            TurnVtxShadowOff(\"verify mismatch (a writer is not tracked)\");\n            ++g_vtxLayoutVer;\n"),
+     ("    if (g_vtxShadowOff.load(std::memory_order_relaxed)) {\n        g_vtxShadowValid = false;\n",
+      "    if (g_vtxShadowOff.load(std::memory_order_relaxed)) {\n        ++g_vtxLayoutVer;\n"
+      "        g_vtxShadowValid = false;\n"),
+     ("    std::memcpy(g_vtxShadow.desc, g_hleGxState.vtxDesc, sizeof(g_vtxShadow.desc));\n",
+      "    ++g_vtxLayoutVer;\n    std::memcpy(g_vtxShadow.desc, g_hleGxState.vtxDesc, sizeof(g_vtxShadow.desc));\n"),
+     ("        for (auto& mask : g_vtxFmtKnown) mask = 0;\n",
+      "        for (auto& mask : g_vtxFmtKnown) mask = 0;\n        ++g_vtxLayoutVer;\n"),
+     ("void ShadowApplyCp(uint8_t reg, uint32_t value) {\n",
+      "void ShadowApplyCp(uint8_t reg, uint32_t value) {\n    ++g_vtxLayoutVer;\n"),
+     ("        for (int i = 0; i < 26; ++i) g_vtxShadow.desc[i] = GX_NONE;\n",
+      "        for (int i = 0; i < 26; ++i) g_vtxShadow.desc[i] = GX_NONE;\n        ++g_vtxLayoutVer;\n"),
+     ("bool ShadowStrideFor(uint32_t vf, uint32_t& stride) {\n    stride = 0;\n",
+      "bool ShadowStrideForSlow(uint32_t vf, uint32_t& stride);\n"
+      "uint64_t g_strideVer[8]{};\nuint32_t g_strideVal[8]{};\nbool g_strideOk[8]{};\n"
+      "bool ShadowStrideFor(uint32_t vf, uint32_t& stride) {\n"
+      "    static const int mode = kartpad_opt ? kartpad_opt(\"gxh_stride_cache\", 1) : 1;\n"
+      "    if (mode == 0 || vf >= 8) return ShadowStrideForSlow(vf, stride);\n"
+      "    if (g_strideVer[vf] == g_vtxLayoutVer) {\n"
+      "        stride = g_strideVal[vf];\n"
+      "        if (mode == 2) {\n"
+      "            uint32_t fresh = 0;\n"
+      "            const bool ok = ShadowStrideForSlow(vf, fresh);\n"
+      "            if (ok != g_strideOk[vf] || (ok && fresh != stride)) {\n"
+      "                TurnVtxShadowOff(\"stride cache differs (an untracked layout write)\");\n"
+      "                ++g_vtxLayoutVer;\n"
+      "                stride = fresh;\n"
+      "                return ok;\n"
+      "            }\n"
+      "        }\n"
+      "        return g_strideOk[vf];\n"
+      "    }\n"
+      "    const bool ok = ShadowStrideForSlow(vf, stride);\n"
+      "    g_strideVer[vf] = g_vtxLayoutVer;\n    g_strideVal[vf] = stride;\n    g_strideOk[vf] = ok;\n"
+      "    return ok;\n}\n"
+      "bool ShadowStrideForSlow(uint32_t vf, uint32_t& stride) {\n    stride = 0;\n"))
+print("vertex strides cached per format")
+
+# ---- 2026-12-26: from the other ports ----
+# The sound clock also ticks when a picture is finished just in time: the wait for the screen serviced it
+# only when more than 2.5 ms were left, so a busy scene could leave the sound without a tick (MK Deception).
+edit("build/wiicompiled-fpscr/runtime/src/hle/vi.cpp",
+     ("        break;\n    }\n    VI_HLE_ProcessRetracesDeferred(1);\n}\n",
+      "        break;\n    }\n    VI_HLE_ProcessRetracesDeferred(1);\n    OS_HLE_ProcessAlarmsDeferred(8);\n    Audio_HLE_PollDeferred();\n}\n"))
+# Paired loads and stores with a scale: powers of two are built directly (same bits as ldexp, work of
+# MK Deception's scripts/psq_test.cpp), and the integer formats no longer take the slowest path.
+PSQ = [("        ? std::ldexp(1.0f, static_cast<int>(scale))\n        : std::ldexp(1.0f, -(64 - static_cast<int>(scale)));",
+        "        ? PpcPowerOfTwoInline(static_cast<int>(scale))\n        : PpcPowerOfTwoInline(-(64 - static_cast<int>(scale)));"),
+       ("        ? std::ldexp(1.0f, -static_cast<int>(scale))\n        : std::ldexp(1.0f, static_cast<int>(64u - scale));",
+        "        ? PpcPowerOfTwoInline(-static_cast<int>(scale))\n        : PpcPowerOfTwoInline(static_cast<int>(64u - scale));"),
+       ("#include \"big_endian.h\"\n", "#include \"big_endian.h\"\n\nconstexpr float PpcPowerOfTwoInline(int exponent)  // -32 to 32\n{\n"
+        "    return __builtin_bit_cast(float, static_cast<uint32_t>(127 + exponent) << 23);\n}\n")]
+_T4 = (("4", "uint8_t"), ("5", "uint16_t"), ("6", "int8_t"), ("7", "int16_t"))
+PSQ.append(("return PpcLoadPairPsqIntegerFastInline<int16_t>(addr);\n        default:\n            break;\n",
+            "return PpcLoadPairPsqIntegerFastInline<int16_t>(addr);\n        default:\n            switch ((gqr >> 16) & 0x7u)\n            {\n"
+            + "".join(f"            case {n}u: return PpcLoadPairPsqIntegerFastInline<{ty}>(addr, (gqr >> 24) & 0x3Fu);\n" for n, ty in _T4)
+            + "            default: break;\n            }\n            break;\n"))
+PSQ.append(("PpcStorePairPsqQuantizedFastInline<uint8_t>(addr, value, 61u);\n            return;\n        default:\n            break;\n",
+            "PpcStorePairPsqQuantizedFastInline<uint8_t>(addr, value, 61u);\n            return;\n        default:\n            switch (gqr & 0x7u)\n            {\n"
+            + "".join(f"            case {n}u: PpcStorePairPsqQuantizedFastInline<{ty}>(addr, value, (gqr >> 8) & 0x3Fu); return;\n" for n, ty in _T4)
+            + "            default: break;\n            }\n            break;\n"))
+edit("build/wiicompiled-fpscr/runtime/include/isa/ppc_isa_quantized.h", *PSQ)
+print("sound clock at every retrace, scaled paired loads and stores")
+
+# ---- 2026-12-26: GPU ----
+# Ten shader optimisations whose pixels are identical (shader_edits.py). The shader caches are rebuilt with them.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from shader_edits import SHADER_EDITS
+edit("build/wiicompiled-fpscr/aurora-main/lib/gx/shader.cpp", *SHADER_EDITS)
+# A pipeline change sends only the fixed state that differs from what the pass already has, and a
+# viewport or scissor set again to the same rectangle is not sent.
+edit("switch/deko/backend_internal.h",
+     ("  bool splitAlphaDirty = false;\n",
+      "  bool splitAlphaDirty = false;\n"
+      "  // Fixed state as last sent in this pass; valid while boundPipeline is set.\n"
+      "  DkRasterizerState raster{};\n  DkDepthStencilState depth{};\n  DkColorState color{};\n  DkColorWriteState write{};\n"
+      "  DkBlendState blend{};\n  std::array<float, 3> bias{};\n  bool vertexInput = true;\n"))
+edit("switch/deko/backend_commands.cpp",
+     ("#include <cstdlib>\n", "#include <cstdlib>\n#include <cstring>\n"),
+     ("bool bind_pipeline() {\n",
+      "template <class T> static bool changed(bool first, T &last, const T &now) {\n"
+      "  if (!first && std::memcmp(&last, &now, sizeof(T)) == 0) return false;\n  last = now;\n  return true;\n}\n"
+      "bool bind_pipeline() {\n"),
+     ("    dkCmdBufBindRasterizerState(R.cmd, &p->raster);\n    dkCmdBufBindDepthStencilState(R.cmd, &p->depth);\n"
+      "    dkCmdBufBindColorState(R.cmd, &p->color);\n    dkCmdBufBindColorWriteState(R.cmd, &p->write);\n    auto blend = p->blend;\n",
+      "    const bool first = !state.boundPipeline, split = state.splitAlphaDirty;\n"
+      "    if (changed(first, state.raster, p->raster)) dkCmdBufBindRasterizerState(R.cmd, &p->raster);\n"
+      "    if (changed(first || split, state.depth, p->depth)) dkCmdBufBindDepthStencilState(R.cmd, &p->depth);\n"
+      "    if (changed(first, state.color, p->color)) dkCmdBufBindColorState(R.cmd, &p->color);\n"
+      "    if (changed(first || split, state.write, p->write)) dkCmdBufBindColorWriteState(R.cmd, &p->write);\n    auto blend = p->blend;\n"),
+     ("    dkCmdBufBindBlendStates(R.cmd, 0, &blend, 1);\n    dkCmdBufSetDepthBias(R.cmd, p->bias[0], p->bias[1], p->bias[2]);\n"
+      "    dkCmdBufBindVtxAttribState(",
+      "    if (changed(first || split, state.blend, blend)) dkCmdBufBindBlendStates(R.cmd, 0, &blend, 1);\n"
+      "    if (changed(first, state.bias, {p->bias[0], p->bias[1], p->bias[2]})) dkCmdBufSetDepthBias(R.cmd, p->bias[0], p->bias[1], p->bias[2]);\n"
+      "    const bool vertexInput = !p->attributes.empty() || !p->vertexStates.empty();\n"
+      "    if (first || vertexInput || state.vertexInput) {\n    dkCmdBufBindVtxAttribState("),
+     ("                               p->vertexStates.size());\n    state.boundPipeline = p.get();\n",
+      "                               p->vertexStates.size());\n    }\n    state.vertexInput = vertexInput;\n    state.boundPipeline = p.get();\n"),
+     ("    DkViewport v{x, y, w, h, near, far};\n", "    DkViewport v{x, y, w, h, near, far};\n    if (std::memcmp(&kd::state.viewport, &v, sizeof v) == 0) return;\n"),
+     ("    DkScissor s{x, y, w, h};\n", "    DkScissor s{x, y, w, h};\n    if (std::memcmp(&kd::state.scissor, &s, sizeof s) == 0) return;\n"))
+print("ten shader optimisations, unchanged GPU state not sent again")
+
+# The renderer thread's bookkeeping (deko_fast.py).
+import deko_fast  # noqa: E402
+
+deko_fast.apply(edit)
+
+# The graphics decode thread and the worker behind it (gxh_fast.py).
+import gxh_fast  # noqa: E402
+
+gxh_fast.apply(edit)
+
+# Nothing reads the vertex layout every frame any more (natives.py).
+import natives  # noqa: E402
+
+natives.apply(edit)
+
+# GPU copies nothing needs (gpu_fast.py).
+import gpu_fast  # noqa: E402
+
+gpu_fast.apply(edit)
+
+# Less work for the graphics worker (gxw_fast.py).
+import gxw_fast  # noqa: E402
+
+gxw_fast.apply(edit, AURORA)
+
+# Rows of primitives, shared copy targets (run_fast.py).
+import run_fast  # noqa: E402
+
+run_fast.apply(edit, AURORA, WS)

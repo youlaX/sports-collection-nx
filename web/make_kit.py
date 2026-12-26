@@ -145,18 +145,23 @@ def make(work, project):
                     arguments.append(linked(a))
                 else:
                     arguments.append(a)
-        files = [p for p in top.rglob("*") if p.is_file() and p.suffix in (".o", ".a", ".ld")]
+        files = [p for p in top.rglob("*") if p.is_file() and p.suffix in (".o", ".a", ".ld", ".sym")]  # .sym: the order of the most used functions
         for p in files:
             rel = p.relative_to(top).as_posix()
             if GAME_MADE.search(rel) or re.search(r"libmkw_(base_shared|data_init)\.a$", rel):
                 continue
-            if p.suffix != ".ld":
+            if p.suffix in (".o", ".a"):
                 run(llvm / "llvm-objcopy.exe", "--strip-debug", p)
             if p.suffix == ".a":
                 for member in run(llvm / "llvm-ar.exe", "t", p).split():
                     if re.search(r"shard_|registration_\d|indirect_dispatch|data_sections_init|guest_symbol_table", member):
                         sys.exit(f"game object {member} in {rel}")
             kit[linked(rel)] = p.read_bytes()
+    folders = {arguments[i + 1] for i, a in enumerate(arguments[:-1]) if a == "-L"}
+    for a in arguments:
+        path = re.search(r"/w/.*", a)
+        if path and path[0] not in kit and path[0] not in folders and not a.startswith(("-L", "-rpath")):
+            sys.exit(f"the linker needs {a}, which is not in the kit")
 
     # 2. How the game's code is compiled, and the headers it includes.
     commands = [c for c in run(ninja, "-C", build, "-t", "commands", "kartpad_full.elf").splitlines()
@@ -180,6 +185,11 @@ def make(work, project):
         for line in run(ninja, "-C", build, "-t", "deps", native).splitlines()[1:]:
             if line.strip() and "self-build" not in line:
                 headers.add(absolute(line.strip()))
+    # What the console's recordings say is hot (work/pgo, sample PGO): names of functions and counts, no code.
+    for profile in sorted({a.partition("=")[2] for keep in flags.values() for a in keep if a.startswith("-fprofile-sample-use=")}):
+        if not profile.startswith("/w/work/pgo/"):
+            sys.exit(f"{profile}: a profile from outside work/pgo")
+        kit[profile] = (work / profile[3:]).read_bytes()
     for h in sorted(headers):
         real = Path(h).resolve()
         kit[web(real.as_posix()) if real.is_relative_to(work) else web(h)] = Path(h).read_bytes()
@@ -194,6 +204,10 @@ def make(work, project):
     yml = (ws / f"build/{project}.yml").read_text(encoding="utf8")
     yml = re.sub(r"path: \S*main(_patched)?\.dol", "path: /ws/main.dol", re.sub(r"path: \S*MAP\.txt", "path: /ws/MAP.txt", yml))
     kit["/ws/build/project.yml"] = yml.encode()
+
+    sys.path.insert(0, str(work / "source/tooling"))
+    import natives
+    kit["/ws/natives.json"] = json.dumps(natives.web_rules(project)).encode()
 
     # 4. The few instructions of the game that are replaced before translating (patch_dol.py), as a list.
     old, new = ((source / "work/extracted/sys" / n).read_bytes() for n in ("main.dol", "main_patched.dol"))
@@ -211,7 +225,9 @@ def make(work, project):
             sys.exit(f"{name} must not be in a kit")
     no_game_bytes(b"".join(kit.values()), old)
     print(f"{project}: {list(flags)}, {len(headers)} headers, {len(patches)} replaced instructions, {len(arguments)} link arguments")
-    return dict(project=project, nro=game["nro"], title=game["title"], non_eabi=game["non_eabi"], link=arguments, flags=flags,
+    return dict(project=project, nro=game["nro"], title=game["title"], non_eabi=game["non_eabi"],
+                reload_elision="1" if project == "wsr" else "0",  # as translate() in source/build_nx.py
+                link=arguments, flags=flags,
                 dol=dict(sha256=hashlib.sha256(old).hexdigest(), patched=hashlib.sha256(new).hexdigest(), patches=patches)), kit
 
 

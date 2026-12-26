@@ -151,7 +151,9 @@ def stage(g, run, ws, logs):
     e = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1", NUGET_PACKAGES=str(B / "nuget"))
     with open(logs / "translator-build.log", "w") as fh:
         rc = subprocess.run([str(sdk), "build", str(wc / "translator/src/Translator.Cli/Translator.Cli.csproj"), "-c", "Release",
-                             "--nologo", "-v", "quiet"], env=e, stdout=fh, stderr=subprocess.STDOUT, cwd=wc / "translator").returncode
+                             "--nologo", "-v", "quiet",
+                             "-p:WarningsNotAsErrors=NU1903"],  # a notice about YamlDotNet, which only reads our own project file
+                            env=e, stdout=fh, stderr=subprocess.STDOUT, cwd=wc / "translator").returncode
     print(f"--- translator build: exit {rc}")
     if rc:
         sys.exit((logs / "translator-build.log").read_text()[-1500:])
@@ -359,8 +361,13 @@ def translate(g, run, ws, logs):
     tr = ws / "private/self-build/translation"
     shutil.rmtree(tr, ignore_errors=True)
     tr.mkdir(parents=True)
-    # Callers reload r14-r31 after every call: skipping that was proven on Mario Kart's code only.
-    run.env.update(KARTPAD_RELOAD_ELISION="0", WSPORTS_NO_RANGES="0")
+    # Callers reload r14-r31 after every call unless the translator proves the callee keeps them (dataflow per
+    # function, GuestNonvolatilePreservationAnalyzer). Proven on Mario Kart's code first; 1.5 turns it on for Resort,
+    # whose table tennis physics is call-heavy (perf.cfg eabi_verify checks indirect calls at run time).
+    # WSPORTS_RELOAD_ELISION=0/1 overrides the per-game default.
+    elide = os.environ.get("WSPORTS_RELOAD_ELISION", "1" if g["project"] == "wsr" else "0")
+    run.env.update(KARTPAD_RELOAD_ELISION=elide, WSPORTS_NO_RANGES="0")
+    print("Reload elision", "on" if elide != "0" else "off")
     yml = ws / "build" / f"{g['project']}.yml"
     with open(logs / "translate.log", "w", encoding="utf8") as fh:
         aio.LOG = fh
@@ -369,6 +376,10 @@ def translate(g, run, ws, logs):
                        "--output-metadata", tr / "base_translation_output.json", **quiet)
         run.translator("generate-data-init", "--project", yml, **quiet)
         single_fma(tr / "functions")  # before the functions are merged into shards
+        sys.path.insert(0, str(HERE / "tooling"))
+        import natives  # hand-written versions of the hottest functions, the invisible strip
+        natives.hook_functions(tr / "functions", g["project"])
+        shutil.copyfile(HERE / "tooling/natives.h", ws / "build/wiicompiled-fpscr/runtime/include/natives.h")
         if g["project"] == "wsr" and os.environ.get("WSR_NAN_TRAPS"):  # slows the collision code down
             trap_nans(tr / "functions")
         run.translator("emit-build-shards", "--project", yml, "--base-metadata", tr / "base_translation_output.json",
@@ -393,6 +404,12 @@ def deko_seeds(g, run, ws):
         out.mkdir(parents=True, exist_ok=True)
         run.python("deko-training.py", "pack-dksh", out / "initial_dksh_cache.bin", seed, mine / "dksh_extra.bin",
                    progress=lambda line: None, quiet=True)
+        sys.path.insert(0, str(HERE / "tooling"))
+        import gx_cache
+        made = (HERE / "tooling/gx_shaders.id").read_text().strip()
+        if made != gx_cache.source_id(ws / "build/wiicompiled-fpscr/aurora-main/lib/gx/shader.cpp"):
+            sys.exit("gx_shaders.bin does not belong to this shader generator: make it again (work/shaderlab/makecache.py)")
+        gx_cache.merge(out / "initial_dksh_cache.bin", HERE / "tooling/gx_shaders.bin", out / "initial_dksh_cache.bin")
         args.append(f"-DKARTPAD_DEKO_SEED={(out / 'initial_dksh_cache.bin').as_posix()}")
     if (mine / "initial_pipeline_cache.db").exists() and (mine / "initial_pipeline_cache.id").exists():
         args.append(f"-DKARTPAD_PIPELINE_SEED={(mine / 'initial_pipeline_cache.db').as_posix()}")
@@ -415,6 +432,15 @@ def configure(g, run, ws, logs):
         if order.is_file():
             cmd.append("-DKARTPAD_SECTION_ORDER=" + order.as_posix())
             print("hot-function order:", order.name)
+        # The translated game code is compiled with what the console's own recordings say is hot (sample PGO).
+        # work/pgo/<project>.extbin comes from builder/pgo-gen.py; WSPORTS_PGO=0 builds without it.
+        pgo = TOP / "work/pgo" / (g["project"] + ".extbin")
+        use = pgo.is_file() and os.environ.get("WSPORTS_PGO", "1") != "0"
+        cmd.append("-DKARTPAD_PGO_PROFILE=" + (pgo.as_posix() if use else ""))
+        # The recordings also cover the runtime, Aurora and the renderer: they get it too (WSPORTS_PGO=shards: only the game).
+        everything = "ON" if use and os.environ.get("WSPORTS_PGO") != "shards" else "OFF"
+        cmd += ["-DKARTPAD_PGO_ALL=" + everything, "-DKARTPAD_PGO_RENDERER=" + everything]
+        print("profile-guided:", pgo.name if use else "off")
         run.run(cmd, progress=lambda line: None, quiet=True)
         aio.LOG = None
     print("CONFIGURE_OK")

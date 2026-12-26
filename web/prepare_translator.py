@@ -32,7 +32,7 @@ def change(file, pattern, new):
 change("GuestNonvolatilePreservationAnalyzer.cs", r"DefaultNonEabiNatives \{ get; \} = new HashSet<uint>.*?;",
        'DefaultNonEabiNatives { get; } = new HashSet<uint>((Environment.GetEnvironmentVariable("WEB_NON_EABI") ?? "")'
        ".Split(',').Select(h => Convert.ToUInt32(h, 16)));")
-# The page never uses this result (KARTPAD_RELOAD_ELISION=0), and it takes minutes in a browser.
+# Only Resort uses this result (KARTPAD_RELOAD_ELISION), and it takes minutes in a browser.
 change("Program.cs", r"\{\s*// Nonvolatile GPRs each body provably returns unchanged",
        "if (GuestNonvolatilePreservation.Enabled)\n            {\n                // Nonvolatile GPRs each body provably returns unchanged")
 # Windows line ends, as on a PC: functions are put into files by their size, so this keeps the code the same as the PC build's.

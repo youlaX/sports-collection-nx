@@ -22,34 +22,26 @@
       your browser from your own disc, and nothing is uploaded.</p>
     <p><a class="button" href="install/">Open the web installer</a></p>
 
-    <h2 id="clocks">Important: clock speed</h2>
-    <p>The games never change your console's clocks. For smooth gameplay, these are the speeds they were tested at. Set them
-      yourself with a clock tool such as sys-clk or Horizon OC:</p>
-    <div class="scroll"><table>
-      <tr><th scope="col">Part</th><th scope="col">Handheld</th><th scope="col">Docked</th></tr>
-      <tr><td>CPU</td><td>1785 MHz</td><td>1785 MHz</td></tr>
-      <tr><td>GPU</td><td>768 MHz</td><td>921 MHz</td></tr>
-      <tr><td>Memory</td><td>1600 MHz</td><td>1600 MHz</td></tr>
-    </table></div>
-    <p><b>Switch v1 or Lite:</b> do not simply copy these. They can be too much for your console, above all in handheld mode.
-      Read up on safe limits for your model first. Raising clocks makes more heat, uses more battery and is at your own risk. At
-      stock speed the games run, but matches slow down.</p>
+    <h2 id="clocks">Clock speed</h2>
+    <p>Version 1.5 is tuned for the console's stock clocks, and the games never change them. In handheld mode they use Nintendo's
+      own 460.8 MHz GPU profile. Two-player table tennis can still dip below 60 frames a second.</p>
+    <p>If you raise the clocks yourself, read up on safe limits for your model first. It makes more heat, uses more battery and is
+      at your own risk.</p>
 
-    <h2>Version 1.1 (in testing)</h2>
-    <p>The source is in the repository. The installer still builds 1.0 until its parts are rebuilt.</p>
+    <h2>Version 1.5</h2>
     <ul>
-      <li><b>Faster:</b> compressed colour and depth buffers, the most-used code placed together in memory (ordered from
-        profiles recorded on the console), less vertex work in Resort, and Nintendo's stock 460.8 MHz GPU profile in
-        handheld mode. CPU and memory clocks are not touched.</li>
-      <li><b>Fixed:</b> Swordplay's Speed Slice closing after about a minute, and slow aiming in Wii Sports being cancelled
-        out as gyro drift.</li>
+      <li><b>Faster:</b> the game code is compiled with profiles recorded on the console, Resort's most used functions are written
+        by hand, and the graphics threads do less work for each draw.</li>
+      <li><b>Fixed:</b> baseball staying on the VS screen, Swordplay's Speed Slice closing after about a minute, and slow aiming in
+        Wii Sports being cancelled out as gyro drift.</li>
+      <li><b>Changed:</b> the clock setting is gone from the players menu, and the launcher can install later versions by itself.
+        For 1.5 everyone has to build once more with the installer.</li>
     </ul>
 
     <h2>Known issues</h2>
     <ul>
-      <li><b>Baseball can stay on the VS screen.</b> Press A several times until it moves on.</li>
-      <li><b>Not smooth at stock clocks.</b> The games never change your console's clocks, so expect slowdowns in matches at stock.
-        See <a href="#clocks">clock speed</a>.</li>
+      <li><b>Two-player table tennis</b> can still dip at stock clocks.</li>
+      <li><b>Swordplay:</b> some effects can look wrong for a moment while slicing.</li>
       <li><b>The first version raised the clocks by itself.</b> If you have it, build the games again and replace the files.</li>
       <li><b>Mii avatars can look corrupted.</b> This is flagged and will be fixed later, not in this version.</li>
       <li>The first visit to a sport can stutter while its shaders are prepared.</li>
