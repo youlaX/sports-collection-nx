@@ -364,6 +364,10 @@ struct Channel {
   bool upReady = false;
   bool reattached = false;  // the same sensor again, after the players menu: forward stands if no turn was missed
   bool centred = false;  // the player clicked a stick: forward is remembered from then on
+  float doubt = 0;  // how far swings may have turned forward since the hand was last calm, radians
+  float calmFor = 0, sinceSwing = 0;  // seconds
+  float tookBack = 0;  // for the log: what SettleHeading turned back, radians, both ways added up
+  u64 lastFollow = 0;  // when the racket or sword last got our direction
   Vec slowBias;  // rest rate the still Joy-Con did not show, learnt from gravity while playing, rad/s
   float aimPitch = 0;  // tilt of the tip that is the middle of the screen, radians
   float aimX = 0, aimY = 0;  // the edge followed the hand this far, in half screens
@@ -482,6 +486,7 @@ void AttachSensors(Channel& c, uint32_t chan, u32 style, u32 sides) {
     c.still = {};
     c.upReady = c.centred = false;
     c.slowBias = {};
+    c.doubt = 0;
     c.lastReport = 0;
   }
   std::fprintf(stderr, "[wiimote] chan %u style 0x%x sides 0x%x grip %d remote=%d left=%d nunchuk=%d start=0x%x/0x%x\n", chan,
@@ -1500,7 +1505,10 @@ void TrackRoom(Channel& c, HidVector& rate, const HidVector& acc, float dt) {
       const Vec fix{off.x * pull, off.y * pull, off.z * pull};
       c.up = Turn(c.up, fix);
       c.front = Turn(c.front, fix);
-      if (!c.still.still) {
+      // A swing leaves a few degrees of tilt behind. Taken for a rest rate, that held it at its limit for whole
+      // rallies (log of 2026-12-27), which alone turned forward by up to 15 degrees a minute.
+      c.sinceSwing = speed > 0.4f ? 0.0f : std::min(c.sinceSwing + dt, 10.0f);
+      if (!c.still.still && c.sinceSwing > 2.0f) {
         c.slowBias = {std::clamp(c.slowBias.x + off.x * learn, -most, most),
                       std::clamp(c.slowBias.y + off.y * learn, -most, most),
                       std::clamp(c.slowBias.z + off.z * learn, -most, most)};
@@ -1742,6 +1750,31 @@ void CentreHeading(Channel& c, const Sample& s) {
   TurnFront(c, std::clamp(Heading(c), -most, most) * s.dt / 40.0f);
 }
 
+// Table tennis and swordplay: what hard swings leave behind. The gyro loses a few degrees in each, left and right as
+// up and down, but only the latter shows against gravity: in the log of 2026-12-27 forward wandered over 100 degrees
+// in two minutes of rallies, and CentreHeading takes hours for that. Between two hits the player is back in front of
+// the TV, so a calm hand settles towards it, never by more than the swings before may have cost.
+std::atomic<bool> g_rally{false};
+constexpr float kSwingLoss = 0.06f;  // of the way turned
+
+void SettleHeading(Channel& c, const Sample& s) {
+  const float speed = Len(s.gyro);
+  if (!g_settings.autoCentre || !g_rally.load(std::memory_order_relaxed)) {
+    c.doubt = 0;
+    return;
+  }
+  if (speed > 3.5f) c.doubt = std::min(c.doubt + speed * s.dt * kSwingLoss, 1.0f);
+  c.calmFor = speed < 1.5f ? c.calmFor + s.dt : 0.0f;
+  if (c.calmFor < 0.12f || c.doubt <= 0) return;
+  c.doubt *= std::exp(-s.dt / 3.0f);
+  if (c.doubt < 0.002f) c.doubt = 0;
+  if ((c.hold & (kBtnA | kBtnB | kBtnZ)) || std::fabs(c.up.y) > 0.9f) return;
+  const float by = std::clamp(Heading(c), -c.doubt, c.doubt) * std::min(s.dt / 0.4f, 1.0f);
+  TurnFront(c, by);
+  c.doubt -= std::fabs(by);
+  c.tookBack += std::fabs(by);
+}
+
 // The remote's x, y and z axes in the room, as the sports read them, from TrackRoom instead of the solver's own
 // tracking. They go back into its work area too: anything else found there next time was put there by the game,
 // which starts a sport with a forward of its own. That is where the Joy-Con happens to point, often a table, so
@@ -1797,6 +1830,7 @@ void CentreHand(uint32_t chan, bool down) {
   if (chan >= kChannels || !g_channels[chan].upReady) return;
   Channel& c = g_channels[chan];
   const float left = Heading(c);
+  c.doubt = 0;
   if (down) {
     Centre(c);
     c.centred = true;
@@ -1816,7 +1850,6 @@ void CentreHand(uint32_t chan, bool down) {
 //   samples of 136 bytes (+44 direction, 3x3), +2360 newest sample.
 constexpr int32_t kHandScene = -12256, kPlayers = -13352, kControllers = -14080;  // from r13
 constexpr int32_t kPullGravity = -27136, kPullPointer = -27132;                   // 0.01 and 0.03, read by 8037C7F4 only
-constexpr uint32_t kHandMark = 0x3F800001;  // 1.0000001, in a matrix the game sets to 1 when a match starts
 
 uint32_t GuestWord(uint32_t a) {
   uint32_t v = 0;
@@ -1851,8 +1884,10 @@ void FollowHands(uint32_t chan, Channel& c, bool down) {
     if (Memory::Read32(r13 + kPullGravity) == 0x3C23D70A) Memory::Write32(r13 + kPullGravity, 0);
     if (Memory::Read32(r13 + kPullPointer) == 0x3CF5C28F) Memory::Write32(r13 + kPullPointer, 0);
     // A match starts: the game has just set the hand straight itself (8037BE7C).
-    if (Memory::Read32(hand + 108) == 0x3F800000 && Memory::Read32(hand + 68) == 0) {
-      Memory::Write32(hand + 108, kHandMark);
+    const u64 now = armGetSystemTick();
+    const bool starts = c.lastFollow == 0 || armTicksToNs(now - c.lastFollow) > 3'000'000'000;
+    c.lastFollow = now;
+    if (starts) {
       CentreHand(chan, false);
       return;
     }
@@ -1945,6 +1980,7 @@ void Step(uint32_t chan) {
     c.angle = {};
     std::fprintf(stderr, "[mpls] chan %u: recentred, was %.0f off\n", chan, Heading(c) * (360.0f / kTau));
     Centre(c);
+    c.doubt = 0;
     c.centred = c.upReady;
   }
   FollowHands(chan, c, (c.hold & ~before & kBtnDown) != 0);
@@ -1999,6 +2035,7 @@ void Step(uint32_t chan) {
       if (ProcessMotionPlus(chan, s, c.hold, NunchukShown(c))) {
         ++c.solved;
         CentreHeading(c, s);
+        SettleHeading(c, s);
         for (int k = 0; k < 3; ++k) std::memcpy(&c.solverRate[k], &s.mpls[k], 4);
         WriteRate(chan, s);
         WriteDirection(chan, c, s);
@@ -2025,9 +2062,9 @@ void Step(uint32_t chan) {
     const float length = std::max(Len(s.acc), 0.01f);
     const float tilt = std::acos(std::clamp(-(up[0] * s.acc.x + up[1] * s.acc.y + up[2] * s.acc.z) / length, -1.0f, 1.0f)) *
                        (360.0f / kTau);
-    std::fprintf(stderr, "[mpls] chan %u mode %u solved %u failed %u gyro %.2f %.2f %.2f bias %.4f slow %.2f %.2f %.2f heading %.0f missed %u kpad rate %.3f %.3f %.3f tilt error %.0f g %.2f\n",
+    std::fprintf(stderr, "[mpls] chan %u mode %u solved %u failed %u gyro %.2f %.2f %.2f bias %.4f slow %.2f %.2f %.2f heading %.0f doubt %.0f took back %.0f missed %u kpad rate %.3f %.3f %.3f tilt error %.0f g %.2f\n",
                  chan, mode, c.solved, c.solveFailed, s.gyro.x, s.gyro.y, s.gyro.z, c.still.bias.x,
-                 c.slowBias.x * 57.3f, c.slowBias.y * 57.3f, c.slowBias.z * 57.3f, Heading(c) * 57.3f, c.missed, rate[0], rate[1], rate[2], tilt, length);
+                 c.slowBias.x * 57.3f, c.slowBias.y * 57.3f, c.slowBias.z * 57.3f, Heading(c) * 57.3f, c.doubt * 57.3f, c.tookBack * 57.3f, c.missed, rate[0], rate[1], rate[2], tilt, length);
   }
   if (c.count == 0) HoldLastSample(c);  // a frame without reports still needs one status
   c.last = c.samples[0];
@@ -2120,6 +2157,7 @@ extern "C" void WsportsNoteDiscFile(const char* path) {
   if (path == nullptr || std::strstr(path, "Scene/") == nullptr) return;
   const bool swing = !std::strncmp(path + 6, "Png", 3) || !std::strncmp(path + 6, "Swf", 3) || !std::strncmp(path + 6, "Arc", 3);
   g_scene.store(swing ? Scene::Swing : Scene::Other, std::memory_order_relaxed);
+  g_rally.store(swing && std::strncmp(path + 6, "Arc", 3) != 0, std::memory_order_relaxed);
 }
 
 extern "C" int WsportsToastLines(char (*lines)[64], int maxLines) {

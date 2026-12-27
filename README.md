@@ -18,6 +18,15 @@ games (`gpu_handheld_460 0` in perf.cfg turns it off).
 If you raise the clocks yourself, with a tool such as sys-clk or Horizon OC, read up on safe limits for your model first: it
 makes more heat, uses more battery and is at your own risk.
 
+## Version 1.5.2
+
+A small update for table tennis and swordplay in Wii Sports Resort. Wii Sports is unchanged.
+
+- After hard hits to the left or right, the racket or sword should no longer stay turned. It eases back to straight ahead once your hand is calm.
+- Fast swings no longer upset the correction for slow drift.
+
+If you have 1.5.0 or 1.5.1, open the launcher and install it from there. You do not need the web installer again.
+
 ## Version 1.5.1
 
 A small update for the motion controls in Wii Sports Resort. Wii Sports is unchanged.
@@ -26,8 +35,6 @@ A small update for the motion controls in Wii Sports Resort. Wii Sports is uncha
 - The racket in table tennis and the sword in swordplay follow the same direction as the other sports.
 - Clicking the stick sets the direction straight in every sport. In table tennis and swordplay, Down does it too.
 - Opening and closing the players menu no longer loses the direction.
-
-If you have 1.5.0, open the launcher and install it from there. You do not need the web installer again.
 
 ## Version 1.5
 

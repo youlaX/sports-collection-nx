@@ -1,0 +1,5 @@
+sports-collection-update 1
+patch switch/wiisports.nro 1.5.2/1.5.1-wiisports.patch 209 7a11c972880f2bea4ad2dd530b7ec2dce0c34a97ddd0b87e5b439019d84277d9
+patch switch/wiisportsresort.nro 1.5.2/1.5.1-wiisportsresort.patch 943454 0ce0b0b4f3a412bf629b0764596000a48896a45c3606d6e5ea205169a871e2ff
+patch switch/wiisports-launcher.nro 1.5.2/1.5.1-wiisports-launcher.patch 216 e483cf4cb485e29dd00e4a2f23e8d811458d7207f54175262926421a97496f8a
+end

@@ -14,6 +14,7 @@ Stops if a patch would carry anything made from a disc. See updates/README.md.
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -137,7 +138,11 @@ def keep(version, launcher, replace):
                        "--replace if that version never went out.")
     home.mkdir(parents=True, exist_ok=True)
     for name, path in wanted.items():
-        shutil.copyfile(path, home / name)
+        (home / name).unlink(missing_ok=True)
+        try:
+            os.link(path, home / name)  # the same file under a second name: takes no space of its own
+        except OSError:
+            shutil.copyfile(path, home / name)
     files = {p.relative_to(TOP / "source/sd").as_posix(): digest(p) for p in sorted((TOP / "source/sd").rglob("*")) if p.is_file()}
     (home / "files.json").write_text(json.dumps(files, indent=1), encoding="utf8")
     return home
