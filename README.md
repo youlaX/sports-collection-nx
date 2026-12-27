@@ -9,9 +9,6 @@ recompilation: the games' code is translated to C++ and compiled for the Switch.
 > This repository has no game code, game data or finished NROs. The installer makes them in your browser, from your own disc.
 > Do not share the NROs it makes: they contain translated game code.
 
-**Original author:** [Alex](https://github.com/Alexgg1014), who started the port and got both games running.
-**Port continued by:** youla, with the work listed under [What changed](#what-changed-since-the-first-version).
-
 ## Clock speed
 
 Version 1.5 is tuned for the console's stock clocks. The games never change your clocks, and the menu no longer has a clock
