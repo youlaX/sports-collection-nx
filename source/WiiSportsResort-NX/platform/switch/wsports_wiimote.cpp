@@ -44,7 +44,6 @@ extern "C" int64_t WsportsMsSinceDiscLoad();
 // Resort's KPAD MotionPlus code, translated: the per-sample solver and the reset the game uses to
 // recentre (PAL 800CFCB0 and 800CE180 in ResortCompiled).
 extern "C" void func_800D02B0(CpuContext*);
-extern "C" void func_800CE780(CpuContext*);
 
 namespace {
 
@@ -72,6 +71,7 @@ constexpr int32_t kKpadErrNone = 0, kKpadErrNoController = -2;
 constexpr uint32_t kKpadStateBase = 0x80770240u, kKpadStateStride = 0x688u, kKpadMplsMode = 0x679u;
 constexpr int32_t kMplsWorkPtr = -0x3B38;
 constexpr uint32_t kMplsWorkSize = 0xDB0u, kMplsRingA = 0xDA0u, kMplsRingB = 0xDA4u, kMplsRingCount = 0xDA8u;
+constexpr uint32_t kMplsWorkDir = 0x20;  // the solver's three direction vectors (800D0674 copies them out)
 constexpr uint32_t kRawSize = 0x42u;
 constexpr uint32_t kRawButton = 0x00, kRawAcc = 0x02, kRawObj = 0x08, kRawDev = 0x28, kRawErr = 0x29,
                    kRawMpStat = 0x36, kRawMpPitch = 0x38, kRawMpYaw = 0x3A, kRawMpRoll = 0x3C, kRawFmt = 0x40;
@@ -225,25 +225,69 @@ struct StillBias {
 };
 
 // Every sensor report, kept by a small thread: the system keeps only the last 16 (80 ms), and what a longer
-// frame missed was a turn the game never heard of. That error stayed until the next re-centre.
-constexpr size_t kReports = 256;
+// frame missed was a turn the game never heard of. That error stayed until the next re-centre. 20 seconds of them:
+// while a sport loads or the players menu is open the game asks for nothing, and the hand turns all the same.
+constexpr size_t kReports = 4096;
 struct SensorRing {
   HidSixAxisSensorHandle handle{};
   bool on = false;
   u64 last = 0, total = 0;  // newest report's number; reports ever kept
+  u64 lastTick = 0;  // when the newest one came
+  bool lost = false;  // more than a second without any since the last look
   std::array<HidSixAxisSensorState, kReports> ring{};
 };
 SensorRing g_rings[kChannels][2];  // remote, Nunchuk
 Mutex g_ringLock;
 
+// The system's list of the last reports, newest first. libnx's hidGetSixAxisSensorStates starts over for as long as
+// two neighbours in the list are not consecutive, so one report lost on the radio kept this thread in there, with
+// the lock the game needs, until the gap had left the list. A gap is no reason to wait: Step() bridges it.
+const HidNpadSixAxisSensorLifo* ReportList(HidSixAxisSensorHandle h) {
+  const auto* shared = static_cast<const HidSharedMemory*>(hidGetSharedmemAddr());
+  const u32 entry = h.player_number == HidNpadIdType_Handheld ? 8 : h.player_number;
+  if (!shared || entry > 8) return nullptr;
+  const HidNpadInternalState& npad = shared->npad.entries[entry].internal_state;
+  switch (h.npad_style_index) {
+    case 3: return &npad.full_key_six_axis_sensor_lifo;
+    case 4: return &npad.handheld_six_axis_sensor_lifo;
+    case 5: return h.device_idx == 0 ? &npad.joy_dual_left_six_axis_sensor_lifo : &npad.joy_dual_right_six_axis_sensor_lifo;
+    case 6: return &npad.joy_left_six_axis_sensor_lifo;
+    case 7: return &npad.joy_right_six_axis_sensor_lifo;
+  }
+  return nullptr;
+}
+
+size_t ReadReports(HidSixAxisSensorHandle handle, HidSixAxisSensorState (&out)[16]) {
+  const HidNpadSixAxisSensorLifo* list = ReportList(handle);
+  if (!list) return hidGetSixAxisSensorStates(handle, out, 16);
+  const u64 count = std::min<u64>(__atomic_load_n(&list->header.count, __ATOMIC_ACQUIRE), 16);
+  const u64 tail = __atomic_load_n(&list->header.tail, __ATOMIC_ACQUIRE) % 17;
+  size_t n = 0;
+  while (n < count) {
+    const auto& slot = list->storage[(tail + 17 - n) % 17];
+    const u64 number = __atomic_load_n(&slot.sampling_number, __ATOMIC_ACQUIRE);
+    std::memcpy(&out[n], &slot.state, sizeof(out[n]));
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    // Being written over, or older than a reconnection: what follows is no use either.
+    if (__atomic_load_n(&slot.sampling_number, __ATOMIC_RELAXED) != number) break;
+    if (n != 0 && out[n].sampling_number >= out[n - 1].sampling_number) break;
+    ++n;
+  }
+  return n;
+}
+
 void PumpRing(SensorRing& r) {
   if (!r.on) return;
   HidSixAxisSensorState states[16]{};
-  const size_t got = hidGetSixAxisSensorStates(r.handle, states, 16);
+  const size_t got = ReadReports(r.handle, states);
   size_t fresh = 0;
   while (fresh < got && states[fresh].sampling_number > r.last) ++fresh;
   for (size_t i = fresh; i-- > 0;) r.ring[r.total++ % kReports] = states[i];
   if (got) r.last = states[0].sampling_number;
+  if (fresh == 0) return;
+  const u64 now = armGetSystemTick();
+  if (r.lastTick != 0 && armTicksToNs(now - r.lastTick) > 1'000'000'000) r.lost = true;
+  r.lastTick = now;
 }
 
 void SensorMain(void*) {
@@ -256,12 +300,17 @@ void SensorMain(void*) {
   }
 }
 
-void WatchSensors(uint32_t chan, bool remoteOn, HidSixAxisSensorHandle remote, bool nunchukOn, HidSixAxisSensorHandle nunchuk) {
+void WatchSensors(uint32_t chan, bool sameRemote, bool remoteOn, HidSixAxisSensorHandle remote, bool nunchukOn, HidSixAxisSensorHandle nunchuk) {
+  // Before every game thread: at their own priority a busy one kept it waiting past the system's 80 ms.
   static Thread thread;
   static bool started = false;
   mutexLock(&g_ringLock);
-  g_rings[chan][0] = {};
-  g_rings[chan][1] = {};
+  const auto clear = [](SensorRing& r) {  // not `= {}`: that is 400 KB on the stack
+    r.last = r.total = r.lastTick = 0;
+    r.lost = false;
+  };
+  if (!sameRemote) clear(g_rings[chan][0]);
+  clear(g_rings[chan][1]);
   g_rings[chan][0].handle = remote;
   g_rings[chan][0].on = remoteOn;
   g_rings[chan][1].handle = nunchuk;
@@ -269,7 +318,15 @@ void WatchSensors(uint32_t chan, bool remoteOn, HidSixAxisSensorHandle remote, b
   mutexUnlock(&g_ringLock);
   if (started) return;
   started = true;
-  if (R_SUCCEEDED(threadCreate(&thread, SensorMain, nullptr, nullptr, 0x8000, 0x2B, -2))) threadStart(&thread);
+  if (R_SUCCEEDED(threadCreate(&thread, SensorMain, nullptr, nullptr, 0x8000, 0x20, -2))) threadStart(&thread);
+}
+
+// Whether the remote was silent for more than a second since the last look: where it points is anybody's guess.
+bool TakeLost(uint32_t chan) {
+  mutexLock(&g_ringLock);
+  const bool lost = std::exchange(g_rings[chan][0].lost, false);
+  mutexUnlock(&g_ringLock);
+  return lost;
 }
 
 // The reports since the last call, newest first.
@@ -302,8 +359,17 @@ struct Channel {
   u64 punchTick = 0;
   u64 lastSampling = 0;
   float posX = 0, posY = 0;
-  Vec up{0, 0, 1};  // which way is up, in the Joy-Con's frame
+  // Where the Joy-Con is in the room: the room's up and forward (the TV) in the Joy-Con's frame.
+  Vec up{0, 0, 1}, front{0, 1, 0};
   bool upReady = false;
+  bool reattached = false;  // the same sensor again, after the players menu: forward stands if no turn was missed
+  bool centred = false;  // the player clicked a stick: forward is remembered from then on
+  Vec slowBias;  // rest rate the still Joy-Con did not show, learnt from gravity while playing, rad/s
+  float aimPitch = 0;  // tilt of the tip that is the middle of the screen, radians
+  float aimX = 0, aimY = 0;  // the edge followed the hand this far, in half screens
+  u64 lastReport = 0;  // number of the last sensor report used
+  uint32_t direction[9]{};  // what was last written as the solver's direction
+  float solverRate[3]{};  // for the log: what the solver made of the last sample's rate
   StillBias still;
   u64 seenNunchuk = 0;
   std::vector<HidSixAxisSensorState> reports, nunchukReports;
@@ -315,10 +381,9 @@ struct Channel {
   float stickX = 0, stickY = 0;
   Vec prevAcc{0, -1, 0}, prevNunchuk{0, -1, 0};
   Sample last;  // newest sample handed out, repeated while no sensor report comes
-  float headingFix = 0, lastHeading = 0;  // CentreHeading, radians
   Vec angle;  // integrated rate in turns, for KPADStatus when the solver is not there
   uint8_t mplsMode = 0;  // what the game last asked for; a change resets the bias learning
-  uint32_t solved = 0, solveFailed = 0;
+  uint32_t solved = 0, solveFailed = 0, missed = 0;
 };
 std::array<Channel, kChannels> g_channels;
 
@@ -368,13 +433,13 @@ void StopSensors(Channel& c) {
 
 // Docking, undocking and reattaching a Joy-Con change the style and invalidate the handles.
 void AttachSensors(Channel& c, uint32_t chan, u32 style, u32 sides) {
-  const bool hadController = c.hasRemote;
+  const bool hadController = c.hasRemote, wasLeft = c.remoteIsLeft;
+  const u32 before = c.remote.type_value;
   StopSensors(c);
   c.style = style;
   c.sides = sides;
   c.assignment = g_assignment;
   c.remoteIsLeft = false;
-  c.lastSampling = 0;
   HidSixAxisSensorHandle h[2]{};
   if (style & HidNpadStyleTag_NpadHandheld) {
     if (R_SUCCEEDED(hidGetSixAxisSensorHandles(h, 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld))) {
@@ -408,10 +473,17 @@ void AttachSensors(Channel& c, uint32_t chan, u32 style, u32 sides) {
   }
   const Result startRemote = c.hasRemote ? hidStartSixAxisSensor(c.remote) : 0;
   const Result startNunchuk = c.hasNunchuk ? hidStartSixAxisSensor(c.nunchuk) : 0;
-  WatchSensors(chan, c.hasRemote, c.remote, c.hasNunchuk, c.nunchuk);
+  const bool same = hadController && c.hasRemote && c.remote.type_value == before && c.remoteIsLeft == wasLeft;
+  WatchSensors(chan, same, c.hasRemote, c.remote, c.hasNunchuk, c.nunchuk);
   c.seenNunchuk = 0;
-  c.still = {};
-  c.upReady = false;
+  c.reattached = same;
+  if (!same) {
+    c.lastSampling = 0;
+    c.still = {};
+    c.upReady = c.centred = false;
+    c.slowBias = {};
+    c.lastReport = 0;
+  }
   std::fprintf(stderr, "[wiimote] chan %u style 0x%x sides 0x%x grip %d remote=%d left=%d nunchuk=%d start=0x%x/0x%x\n", chan,
                style, sides, static_cast<int>(g_grip.load()), c.hasRemote, c.remoteIsLeft, c.hasNunchuk, startRemote,
                startNunchuk);
@@ -1366,41 +1438,104 @@ uint32_t MapButtons(const Channel& c, u64 held) {
   return out;
 }
 
-// The pointer turns with the room, not with the Joy-Con: left is left however the hand is rolled. `up` follows
-// the gyro and is pulled to gravity whenever the hand is calm. With the tip near vertical there is no such left
-// and right, and the Joy-Con's own axes are used.
-void AimPointer(Channel& c, const HidVector& rate, const HidVector& acc, int flip, float dt) {
-  Vec& up = c.up;
-  const float k = dt * 6.2831853f, g = std::sqrt(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
-  up = {up.x + (up.y * rate.z - up.z * rate.y) * k, up.y + (up.z * rate.x - up.x * rate.z) * k,
-        up.z + (up.x * rate.y - up.y * rate.x) * k};
+Vec Cross(Vec a, Vec b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+float Dot(Vec a, Vec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+// v turned by the rotation vector r, exactly: a shake is a few degrees per report, and what a first-order
+// step loses there does not come back.
+Vec Turn(Vec v, Vec r) {
+  const float angle = Len(r);
+  if (angle < 1e-7f) return v;
+  const Vec axis{r.x / angle, r.y / angle, r.z / angle}, side = Cross(axis, v);
+  const float s = std::sin(angle), co = std::cos(angle), along = Dot(axis, v) * (1.0f - co);
+  return {v.x * co + side.x * s + axis.x * along, v.y * co + side.y * s + axis.y * along,
+          v.z * co + side.z * s + axis.z * along};
+}
+
+// How far left of forward the Joy-Con points, radians. The tip tells it; near vertical its right side does.
+float Heading(const Channel& c) {
+  const Vec right = Cross(c.front, c.up);
+  if (right.y * right.y + c.front.y * c.front.y > 0.12f) return std::atan2(-right.y, c.front.y);
+  return std::atan2(c.front.x, right.x);
+}
+
+// Forward moves this far to the left.
+void TurnFront(Channel& c, float left) {
+  const Vec right = Cross(c.front, c.up);
+  const float co = std::cos(left), si = std::sin(left);
+  c.front = {c.front.x * co - right.x * si, c.front.y * co - right.y * si, c.front.z * co - right.z * si};
+}
+
+// Where the Joy-Con points now is the middle of the screen, for the pointer and for the MotionPlus.
+void Centre(Channel& c) {
+  TurnFront(c, Heading(c));
+  c.aimPitch = std::asin(std::clamp(c.up.y, -1.0f, 1.0f));
+  c.aimX = c.aimY = 0;
+}
+
+// Turns the room around the Joy-Con by one report. `rate` in turns per second; what is left of its rest rate
+// is taken off. Gravity holds up and down, but only while the hand is calm: in a shake the accelerometer feels
+// the hand, and the game's own solver, which followed it all the same (3% a report within 0.4 g), came out of
+// every fast rally with another forward. That correction never turns left or right by itself.
+void TrackRoom(Channel& c, HidVector& rate, const HidVector& acc, float dt) {
+  if (c.still.still) c.slowBias = {};
+  else rate = {rate.x - c.slowBias.x / kTau, rate.y - c.slowBias.y / kTau, rate.z - c.slowBias.z / kTau};
+  const Vec step{-rate.x * kTau * dt, -rate.y * kTau * dt, -rate.z * kTau * dt};
+  c.up = Turn(c.up, step);
+  c.front = Turn(c.front, step);
+  const float g = std::sqrt(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
   if (g > 0.3f) {
-    const float pull = c.upReady ? std::max(0.0f, 1.0f - std::fabs(g - 1.0f) * 5.0f) * 0.02f : 1.0f;
-    up = {up.x + (-acc.x / g - up.x) * pull, up.y + (-acc.y / g - up.y) * pull, up.z + (-acc.z / g - up.z) * pull};
-    c.upReady = true;
+    const Vec up{-acc.x / g, -acc.y / g, -acc.z / g};
+    if (!c.upReady) {
+      c.up = up;
+      const Vec ahead = up.y * up.y < 0.9f ? Vec{0, 1, 0} : Vec{0, 0, up.y > 0 ? -1.0f : 1.0f};
+      const float d = Dot(ahead, up);
+      c.front = {ahead.x - up.x * d, ahead.y - up.y * d, ahead.z - up.z * d};
+      c.upReady = true;
+    } else {
+      const float speed = std::sqrt(rate.x * rate.x + rate.y * rate.y + rate.z * rate.z);
+      const float calm = std::max(0.0f, 1.0f - std::fabs(g - 1.0f) * 10.0f) * std::max(0.0f, 1.0f - speed * 3.0f);
+      const Vec off = Cross(c.up, up);
+      const float pull = calm * std::min(dt * 1.5f, 1.0f), learn = calm * dt * 0.01f, most = 0.0026f;
+      const Vec fix{off.x * pull, off.y * pull, off.z * pull};
+      c.up = Turn(c.up, fix);
+      c.front = Turn(c.front, fix);
+      if (!c.still.still) {
+        c.slowBias = {std::clamp(c.slowBias.x + off.x * learn, -most, most),
+                      std::clamp(c.slowBias.y + off.y * learn, -most, most),
+                      std::clamp(c.slowBias.z + off.z * learn, -most, most)};
+      }
+    }
   }
-  const float length = std::max(Len(up), 0.01f);
-  up = {up.x / length, up.y / length, up.z / length};
-  const float flat = std::sqrt(up.x * up.x + up.z * up.z), room = std::clamp((flat - 0.35f) * 4.0f, 0.0f, 1.0f);
-  const float yawRoom = rate.x * up.x + rate.y * up.y + rate.z * up.z;
-  const float pitchRoom = (rate.x * up.z - rate.z * up.x) / std::max(flat, 0.01f);
-  float yawLeft = rate.z + (yawRoom - rate.z) * room, pitchUp = rate.x + (pitchRoom - rate.x) * room;
-  if (flip & 1) pitchUp = -pitchUp;
-  if (flip & 2) yawLeft = -yawLeft;
-  c.posX -= yawLeft * 360.0f * dt / g_settings.pointerYaw;
-  c.posY -= pitchUp * 360.0f * dt / g_settings.pointerPitch;
-  // A swing leaves the screen and comes back to where it was. Stopping the pointer at the edge, as before,
-  // moved its centre every time. If the hand stays outside, the edge comes to it within a second.
-  c.posX = std::clamp(c.posX, -5.0f, 5.0f);
-  c.posY = std::clamp(c.posY, -5.0f, 5.0f);
-  if (std::fabs(rate.x) + std::fabs(rate.y) + std::fabs(rate.z) < 0.12f) {
-    const auto ease = [dt](float& p) {
-      const float edge = std::clamp(p, -1.05f, 1.05f);
-      p += (edge - p) * std::min(dt * 1.5f, 1.0f);
-    };
-    ease(c.posX);
-    ease(c.posY);
-  }
+  const float up = std::max(Len(c.up), 0.01f);
+  c.up = {c.up.x / up, c.up.y / up, c.up.z / up};
+  const float lean = Dot(c.front, c.up);
+  c.front = {c.front.x - c.up.x * lean, c.front.y - c.up.y * lean, c.front.z - c.up.z * lean};
+  const float front = std::max(Len(c.front), 0.01f);
+  c.front = {c.front.x / front, c.front.y / front, c.front.z / front};
+}
+
+// The pointer is where the tip points, whatever way it got there and however the hand is rolled: shaken and
+// brought back, it is on the same spot. Adding up left and right turns, as before, was not: a wrist that also
+// rolls or lifts left an offset behind every time.
+void AimPointer(Channel& c, const HidVector& rate, float dt) {
+  const Vec right = Cross(c.front, c.up);
+  const float s = std::sin(c.aimPitch), co = std::cos(c.aimPitch);
+  const float x = std::atan2(right.y, c.front.y * co + c.up.y * s);
+  const float y = std::asin(std::clamp(c.up.y * co - c.front.y * s, -1.0f, 1.0f));
+  c.posX = x * (360.0f / kTau) / g_settings.pointerYaw + c.aimX;
+  c.posY = -y * (360.0f / kTau) / g_settings.pointerPitch + c.aimY;
+  // Until the player has clicked a stick, forward is a guess: if the hand stays outside, the edge comes to it
+  // within a second. After the click it is known: a swing past the edge comes back to the same spot.
+  if (c.still.still || std::fabs(rate.x) + std::fabs(rate.y) + std::fabs(rate.z) >= 0.12f) return;
+  const auto ease = [&](float& p, float& moved, float degrees) {
+    float by = (std::clamp(p, -1.05f, 1.05f) - p) * std::min(dt * 1.5f, 1.0f);
+    if (c.centred) by = std::clamp(by, -dt * 0.05f / degrees, dt * 0.05f / degrees);  // the drift of a good gyro
+    p += by;
+    moved += by;
+  };
+  ease(c.posX, c.aimX, g_settings.pointerYaw);
+  ease(c.posY, c.aimY, g_settings.pointerPitch);
 }
 
 // One batch per game frame, so every reader of a frame gets the same samples. Timed on the system
@@ -1590,45 +1725,149 @@ bool ProcessMotionPlus(uint32_t chan, Sample& s, uint32_t hold, bool nunchuk) {
   return true;
 }
 
-// The game's recentre: KPADResetMpls-like, also run by the game itself when a sport starts.
-void ResetMotionPlus(uint32_t chan) {
-  if (TryGetCpuContext() == nullptr) return;
-  GuestInterruptCallbackContext call;
-  call.get()->gpr[3] = chan;
-  func_800CE780(call.get());
-}
-
 // Left and right of the MotionPlus. Gravity keeps up and down right, but nothing here tells where the TV is: the
-// Wii re-read that from the sensor bar whenever the remote pointed at it, and without it a small error per swing
-// adds up until the racket or the sword points the wrong way. A player faces the TV, so over time the middle of
-// what the hand does is the TV. The heading is pulled there: hardly at all near the middle, faster the further
-// off, and never while A, B or Z is held (a drawn bow, a guard, a throw) or the hand swings.
+// Wii re-read that from the sensor bar whenever the remote pointed at it. What little the gyro still drifts is
+// taken back by the middle of what the hand does, since a player faces the TV: half a degree a second at most, and
+// a twentieth once the player has centred, which is what the Joy-Cons in the logs of 2026-12-26 drifted. More than
+// that moved forward itself when a racket was held to one side. Never while A, B or Z is held (a drawn bow, a
+// guard, a throw), the hand swings or the Joy-Con lies on the table.
 enum class Scene : int { Other = 0, Swing = 1 };
 std::atomic<Scene> g_scene{Scene::Other};
 
-void CentreHeading(Channel& c, Sample& s) {
-  float d[9];
-  std::memcpy(d, &s.mpls[6], sizeof(d));  // the remote's x, y and z axes in the room
-  const float sn = d[6] - d[2], cs = d[0] + d[8];
-  if (sn * sn + cs * cs < 0.1f) return;  // upside down: no heading
-  const auto wrap = [](float a) { return std::remainder(a, kTau); };
-  const float heading = std::atan2(sn, cs), turned = Len(s.gyro) * s.dt;
-  // The game re-centred by itself (a sport starts): what was corrected until now is void.
-  if (std::fabs(wrap(heading - c.lastHeading)) > turned * 3.0f + 0.5f) c.headingFix = 0;
-  c.lastHeading = heading;
+void CentreHeading(Channel& c, const Sample& s) {
   if (!g_settings.autoCentre || g_scene.load(std::memory_order_relaxed) != Scene::Swing) return;
-  if (!(c.hold & (kBtnA | kBtnB | kBtnZ)) && Len(s.gyro) < 2.0f) {
-    const float off = wrap(heading + c.headingFix), far = std::fabs(off);
-    const float seconds = far < 0.35f ? 40.0f : far < 1.4f ? 15.0f : 3.0f;
-    c.headingFix = wrap(c.headingFix - off * s.dt / seconds);
-  }
-  const float co = std::cos(c.headingFix), si = std::sin(c.headingFix);
-  for (int i = 0; i < 9; i += 3) {
-    const float x = d[i], z = d[i + 2];
-    d[i] = co * x + si * z;
-    d[i + 2] = co * z - si * x;
-  }
+  if (c.still.still || (c.hold & (kBtnA | kBtnB | kBtnZ)) || Len(s.gyro) >= 2.0f) return;
+  if (std::fabs(c.up.y) > 0.9f) return;  // upright: no left and right
+  const float most = c.centred ? 0.035f : 0.35f;
+  TurnFront(c, std::clamp(Heading(c), -most, most) * s.dt / 40.0f);
+}
+
+// The remote's x, y and z axes in the room, as the sports read them, from TrackRoom instead of the solver's own
+// tracking. They go back into its work area too: anything else found there next time was put there by the game,
+// which starts a sport with a forward of its own. That is where the Joy-Con happens to point, often a table, so
+// it only counts until the player has said where the TV is.
+void WriteDirection(uint32_t chan, Channel& c, Sample& s) {
+  const Vec right = Cross(c.front, c.up);
+  const float d[9] = {right.x, -c.up.x, -c.front.x, -right.z, c.up.z, c.front.z, -right.y, c.up.y, c.front.y};
   std::memcpy(&s.mpls[6], d, sizeof(d));
+  std::memcpy(c.direction, d, sizeof(d));
+  uint32_t base = 0;
+  if (!Memory::TryRead32(TryGetCpuContext()->gpr[13] + kMplsWorkPtr, base) || base == 0) return;
+  for (uint32_t i = 0; i < 9; ++i) Memory::Write32(base + chan * kMplsWorkSize + kMplsWorkDir + i * 4, c.direction[i]);
+}
+
+// The rates and angles the sports add up themselves (golf, bowling, frisbee). The solver keeps learning a rest rate
+// from whatever turns slowly: in the console's logs left and right was up to 4.9 degrees a second off after a start
+// and wandered within one later. The Joy-Con's rest rate is gone already, so they get the rate as measured. Turns a
+// second; axes and signs as the solver gives them (4656 pairs in the logs, correlation 1.0000).
+void WriteRate(uint32_t chan, Sample& s) {
+  uint32_t base = 0;
+  if (!Memory::TryRead32(TryGetCpuContext()->gpr[13] + kMplsWorkPtr, base) || base == 0) return;
+  const uint32_t work = base + chan * kMplsWorkSize + 8;  // rate, angle
+  const float rate[3] = {-s.gyro.x / kTau, -s.gyro.z / kTau, s.gyro.y / kTau};
+  for (uint32_t i = 0; i < 3; ++i) {
+    float solver, angle;
+    std::memcpy(&solver, &s.mpls[i], 4);
+    std::memcpy(&angle, &s.mpls[3 + i], 4);
+    angle += (rate[i] - solver) * s.dt;
+    std::memcpy(&s.mpls[i], &rate[i], 4);
+    std::memcpy(&s.mpls[3 + i], &angle, 4);
+    WriteFloat(work + 12 + i * 4, angle);
+  }
+}
+
+void NoteGameCentre(uint32_t chan, Channel& c) {
+  uint32_t base = 0;
+  if (c.centred || TryGetCpuContext() == nullptr) return;
+  if (!Memory::TryRead32(TryGetCpuContext()->gpr[13] + kMplsWorkPtr, base) || base == 0) return;
+  const uint32_t work = base + chan * kMplsWorkSize;
+  if (!Memory::Contains(work, kMplsWorkSize)) return;
+  for (uint32_t i = 0; i < 9; ++i) {
+    if (Memory::Read32(work + kMplsWorkDir + i * 4) == c.direction[i]) continue;
+    const float left = Heading(c);
+    TurnFront(c, left);
+    c.aimX -= left * (360.0f / kTau) / g_settings.pointerYaw;  // the pointer stays where it is
+    return;
+  }
+}
+
+// Table tennis and swordplay set the hand straight. Down is the player's word that the Joy-Con points at the TV; the
+// start of a match asks for it too, and counts like the game's other resets until a stick or Down was used.
+void CentreHand(uint32_t chan, bool down) {
+  if (chan >= kChannels || !g_channels[chan].upReady) return;
+  Channel& c = g_channels[chan];
+  const float left = Heading(c);
+  if (down) {
+    Centre(c);
+    c.centred = true;
+  } else if (!c.centred) {
+    TurnFront(c, left);
+    c.aimX -= left * (360.0f / kTau) / g_settings.pointerYaw;
+  }
+  std::fprintf(stderr, "[mpls] chan %u: hand set straight (%s), was %.0f off\n", chan, down ? "Down" : "match", left * (360.0f / kTau));
+}
+
+// Table tennis and swordplay do not read the MotionPlus direction. Their hand (8037C7F4) adds up the rates again and
+// pulls the sum towards gravity and towards a pointer with a level sensor bar, which a Joy-Con has not: after a shake
+// racket and sword came back to another place. Both pulls are numbers in the game's memory, and before each frame the
+// newest sample the game goes on from gets the direction the other sports read. Only data: the game's own code stays as
+// it was built from the disc, so an update can be a patch.
+//   hand: +8 player, +12 in use, +60 frames since it was drawn, +68 blend and +108 its matrix (3x3), +184 ring of 16
+//   samples of 136 bytes (+44 direction, 3x3), +2360 newest sample.
+constexpr int32_t kHandScene = -12256, kPlayers = -13352, kControllers = -14080;  // from r13
+constexpr int32_t kPullGravity = -27136, kPullPointer = -27132;                   // 0.01 and 0.03, read by 8037C7F4 only
+constexpr uint32_t kHandMark = 0x3F800001;  // 1.0000001, in a matrix the game sets to 1 when a match starts
+
+uint32_t GuestWord(uint32_t a) {
+  uint32_t v = 0;
+  return a != 0 && Memory::TryRead32(a, v) ? v : 0;
+}
+
+// The channel player `player` holds, looked up as 8037D2E4 does; kChannels if none.
+uint32_t ChannelOfPlayer(uint32_t r13, uint32_t player) {
+  const uint32_t players = GuestWord(r13 + kPlayers), list = GuestWord(r13 + kControllers);
+  const uint32_t count = GuestWord(players + 8);
+  if (players == 0 || list == 0 || count == 0 || count > 16) return kChannels;
+  const uint32_t index = GuestWord(GuestWord(players + 16) + std::min(player, count - 1) * 16) >> 24;
+  if (index >= GuestWord(list + 24)) return kChannels;
+  const uint32_t controller = GuestWord(GuestWord(list + 28) + index * 4);
+  return controller != 0 ? GuestWord(controller + 4) : kChannels;
+}
+
+void FollowHands(uint32_t chan, Channel& c, bool down) {
+  if (TryGetCpuContext() == nullptr || c.mplsMode == 0 || !c.upReady) return;
+  float length = 0;  // no direction handed out yet: nothing to follow
+  for (int i = 0; i < 3; ++i) length += c.direction[i] * c.direction[i];
+  if (std::fabs(length - 1.0f) > 0.02f) return;
+  const uint32_t r13 = TryGetCpuContext()->gpr[13];
+  const uint32_t scene = GuestWord(r13 + kHandScene), hands = scene != 0 ? GuestWord(scene + 340) : 0;
+  if (hands == 0) return;
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t hand = GuestWord(hands + 8 + i * 4);
+    if (hand == 0 || !Memory::Contains(hand, 2368) || Memory::Read32(hand + 12) != 1) continue;
+    if (ChannelOfPlayer(r13, Memory::Read32(hand + 8)) != chan) continue;
+    const uint32_t ring = hand + 184, newest = Memory::Read32(hand + 2360);
+    if (newest < ring || newest > ring + 15 * 136 || (newest - ring) % 136 != 0) continue;
+    if (Memory::Read32(r13 + kPullGravity) == 0x3C23D70A) Memory::Write32(r13 + kPullGravity, 0);
+    if (Memory::Read32(r13 + kPullPointer) == 0x3CF5C28F) Memory::Write32(r13 + kPullPointer, 0);
+    // A match starts: the game has just set the hand straight itself (8037BE7C).
+    if (Memory::Read32(hand + 108) == 0x3F800000 && Memory::Read32(hand + 68) == 0) {
+      Memory::Write32(hand + 108, kHandMark);
+      CentreHand(chan, false);
+      return;
+    }
+    // Down, while the hand is in play and not in a pause: the game sets it straight later in this frame.
+    if (down && Memory::Read32(hand + 60) == 0) {
+      CentreHand(chan, true);
+      return;
+    }
+    for (uint32_t k = 0; k < 9; ++k) {
+      uint32_t bits;
+      std::memcpy(&bits, &c.direction[k], 4);
+      Memory::Write32(newest + 44 + k * 4, bits);
+    }
+    return;
+  }
 }
 
 void HoldLastSample(Channel& c) {
@@ -1693,6 +1932,7 @@ void Step(uint32_t chan) {
 
   const u64 held = padGetButtons(&c.pad);
   WatchSelectorButton(c, held, now);
+  const uint32_t before = c.hold;
   c.hold = MapButtons(c, held);
   const uint8_t mode = RequestedMplsMode(chan);
   if (mode != c.mplsMode) {
@@ -1703,12 +1943,11 @@ void Step(uint32_t chan) {
   if (padGetButtonsDown(&c.pad) & (HidNpadButton_StickL | HidNpadButton_StickR)) {  // recentre
     c.posX = c.posY = 0;
     c.angle = {};
-    if (mode != 0) {
-      ResetMotionPlus(chan);
-      c.headingFix = c.lastHeading = 0;
-      std::fprintf(stderr, "[mpls] chan %u: recentred\n", chan);
-    }
+    std::fprintf(stderr, "[mpls] chan %u: recentred, was %.0f off\n", chan, Heading(c) * (360.0f / kTau));
+    Centre(c);
+    c.centred = c.upReady;
   }
+  FollowHands(chan, c, (c.hold & ~before & kBtnDown) != 0);
   // A pair: the Nunchuk half's stick. One Joy-Con: its own, for the emulated Nunchuk.
   const bool ownStick = !c.hasNunchuk && !(c.style & (HidNpadStyleTag_NpadHandheld | HidNpadStyleTag_NpadFullKey));
   const HidAnalogStickState stick = padGetStickPos(&c.pad, c.remoteIsLeft != ownStick ? 1 : 0);
@@ -1719,12 +1958,28 @@ void Step(uint32_t chan) {
   size_t gotNunchuk = c.hasNunchuk ? TakeReports(chan, 1, c.seenNunchuk, c.nunchukReports) : 0;
   const std::vector<HidSixAxisSensorState>&states = c.reports, &nunchuk = c.nunchukReports;
 
+  if (got != 0 && TakeLost(chan) && c.reattached) c.upReady = c.centred = false;
+  if (got != 0) c.reattached = false;
+
   // Sensor reports arrive newest first. Aim oldest to newest, then store them newest first.
   const size_t fresh = got;
   for (size_t i = fresh; i-- > 0;) {
-    const float dt = std::clamp(states[i].delta_time / 1e9f, 0.001f, 0.03f);
-    const HidVector rate = c.still.Correct(RightJoyConFrame(states[i].angular_velocity, c.remoteIsLeft), dt);
-    AimPointer(c, rate, RightJoyConFrame(states[i].acceleration, c.remoteIsLeft), 0, dt);
+    float dt = std::clamp(states[i].delta_time / 1e9f, 0.001f, 0.03f);
+    // Reports that never came turned the hand too: this one stands for them.
+    const u64 number = states[i].sampling_number;
+    if (c.lastReport != 0 && number > c.lastReport + 1) {
+      c.missed += static_cast<uint32_t>(std::min<u64>(number - c.lastReport - 1, 1000));
+      if (dt < 0.0075f) dt = std::min(dt * static_cast<float>(std::min<u64>(number - c.lastReport, 10)), 0.05f);
+    }
+    c.lastReport = number;
+    HidVector rate = c.still.Correct(RightJoyConFrame(states[i].angular_velocity, c.remoteIsLeft), dt);
+    const bool first = !c.upReady;
+    TrackRoom(c, rate, RightJoyConFrame(states[i].acceleration, c.remoteIsLeft), dt);
+    if (first && c.upReady) {
+      Centre(c);
+      if (std::fabs(c.aimPitch) > 0.8f) c.aimPitch = 0;  // picked up from a lap or hanging down: level
+    }
+    AimPointer(c, rate, dt);
     Sample older;  // past the 16 the game can take: its turn still counts
     Sample& s = i < kMaxSamples ? c.samples[i] : older;
     s.acc = ToKpad(RightJoyConFrame(states[i].acceleration, c.remoteIsLeft));
@@ -1739,10 +1994,14 @@ void Step(uint32_t chan) {
     s.dt = dt;
     s.gyro = ToWiiGyro(rate);
     s.mplsValid = false;
-    if (mode != 0) {
+    if (mode != 0 && i < 4 * kMaxSamples) {  // what a long load left behind only turns the room
+      NoteGameCentre(chan, c);
       if (ProcessMotionPlus(chan, s, c.hold, NunchukShown(c))) {
         ++c.solved;
         CentreHeading(c, s);
+        for (int k = 0; k < 3; ++k) std::memcpy(&c.solverRate[k], &s.mpls[k], 4);
+        WriteRate(chan, s);
+        WriteDirection(chan, c, s);
       } else {
         ++c.solveFailed;
       }
@@ -1759,17 +2018,16 @@ void Step(uint32_t chan) {
   }
   if ((mode != 0 || g_settings.mplsLog) && (c.batch % (g_settings.mplsLog ? 60 : 600)) == 1 && fresh) {
     const Sample& s = c.samples[0];
-    float rate[3]{};
-    for (int i = 0; i < 3; ++i) std::memcpy(&rate[i], &s.mpls[i], 4);
+    const float* rate = c.solverRate;
     // The solver's "up" against gravity: a few degrees while the Joy-Con is still, or an axis is wrong.
     float up[3]{};
     for (int i = 0; i < 3; ++i) std::memcpy(&up[i], &s.mpls[7 + i * 3], 4);
     const float length = std::max(Len(s.acc), 0.01f);
     const float tilt = std::acos(std::clamp(-(up[0] * s.acc.x + up[1] * s.acc.y + up[2] * s.acc.z) / length, -1.0f, 1.0f)) *
                        (360.0f / kTau);
-    std::fprintf(stderr, "[mpls] chan %u mode %u solved %u failed %u gyro %.2f %.2f %.2f bias %.4f heading %.0f fix %.0f kpad rate %.3f %.3f %.3f tilt error %.0f g %.2f\n",
+    std::fprintf(stderr, "[mpls] chan %u mode %u solved %u failed %u gyro %.2f %.2f %.2f bias %.4f slow %.2f %.2f %.2f heading %.0f missed %u kpad rate %.3f %.3f %.3f tilt error %.0f g %.2f\n",
                  chan, mode, c.solved, c.solveFailed, s.gyro.x, s.gyro.y, s.gyro.z, c.still.bias.x,
-                 c.lastHeading * 57.3f, c.headingFix * 57.3f, rate[0], rate[1], rate[2], tilt, length);
+                 c.slowBias.x * 57.3f, c.slowBias.y * 57.3f, c.slowBias.z * 57.3f, Heading(c) * 57.3f, c.missed, rate[0], rate[1], rate[2], tilt, length);
   }
   if (c.count == 0) HoldLastSample(c);  // a frame without reports still needs one status
   c.last = c.samples[0];
